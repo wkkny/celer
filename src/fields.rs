@@ -3,12 +3,24 @@
 use gpui::{App, Entity, Styled, Window};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 
+use crate::theme;
+
 pub fn line(state: &Entity<InputState>) -> Input {
-    Input::new(state).appearance(false).bordered(false).w_full()
+    // Force WPUI foreground: kit Input defaults to ActiveTheme, which can stay
+    // on light text colors while our chrome is dark (unreadable ⌘K field).
+    Input::new(state)
+        .appearance(false)
+        .bordered(false)
+        .w_full()
+        .text_color(theme::text_primary())
 }
 
 pub fn area(state: &Entity<TextareaState>) -> Textarea {
-    Textarea::new(state).appearance(false).bordered(false).w_full()
+    Textarea::new(state)
+        .appearance(false)
+        .bordered(false)
+        .w_full()
+        .text_color(theme::text_primary())
 }
 
 pub fn value(state: &Entity<InputState>, cx: &App) -> String {

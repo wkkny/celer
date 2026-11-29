@@ -96,12 +96,16 @@ pub struct Wpui {
     jump_to_latest: bool,
     /// Media downloads in flight, as (chat, message id).
     downloading: HashSet<(String, String)>,
+    /// Videos whose first-frame preview is being (or was) made.
+    previews_requested: HashSet<(String, String)>,
     /// Downloads the user clicked on: open them when they land.
     open_when_downloaded: HashSet<(String, String)>,
     /// The message the next send replies to.
     replying: Option<ReplyDraft>,
     /// The emoji grid for typing is open.
     composer_emoji: bool,
+    /// Which tab of that grid: emoji, your GIFs or your stickers.
+    composer_tab: ComposerTab,
     /// When a click outside last closed it (so its own button can't reopen it).
     composer_emoji_closed: Option<Instant>,
     /// The message whose reaction picker is open (shared with row rendering).
@@ -142,6 +146,8 @@ pub struct Wpui {
     notice_seq: u64,
     /// A typed number waiting for its "is it on WhatsApp?" answer.
     pending_number: Option<String>,
+    /// GIFs playing inline in the open chat (most recent first, capped).
+    gif_players: Rc<RefCell<GifPlayers>>,
     /// The video playing inline, shared with the message list's row renderer.
     playing: Rc<RefCell<Option<Playing>>>,
     focus_handle: FocusHandle,
@@ -283,10 +289,13 @@ impl Wpui {
             jump_to_latest: false,
             downloading: HashSet::new(),
             open_when_downloaded: HashSet::new(),
+            previews_requested: HashSet::new(),
             playing: Rc::new(RefCell::new(None)),
+            gif_players: Rc::new(RefCell::new(Vec::new())),
             replying: None,
             reaction_picker: Rc::new(RefCell::new(None)),
             composer_emoji: false,
+            composer_tab: ComposerTab::Emoji,
             composer_emoji_closed: None,
             sidebar_mode: SidebarMode::Chats,
             badge: usize::MAX,
@@ -333,6 +342,10 @@ impl Wpui {
                 (false, false)
             }
             WaEvent::Me(_) => (true, true),
+            WaEvent::Deleted { chat, .. }
+            | WaEvent::Edited { chat, .. }
+            | WaEvent::Removed { chat, .. }
+            | WaEvent::ChatCleared { chat, .. } => (true, Some(chat.as_str()) == selected),
             WaEvent::Profile { .. } => (false, false),
             WaEvent::GroupCreated { .. } | WaEvent::GroupLeft { .. } | WaEvent::GroupInfo(_) => (true, true),
             WaEvent::NumberChecked { .. } | WaEvent::Notice(_) | WaEvent::InviteLink { .. } => (false, false),
@@ -442,6 +455,29 @@ impl Wpui {
                 self.schedule_save(cx);
             }
             WaEvent::Me(jids) => self.store.set_me(jids),
+            WaEvent::Deleted { chat, id, .. } => {
+                if self.store.mark_deleted(&chat, &id) {
+                    self.schedule_save(cx);
+                }
+            }
+            WaEvent::Edited { chat, id, text } => {
+                if self.store.edit_message(&chat, &id, text) {
+                    self.schedule_save(cx);
+                }
+            }
+            WaEvent::Removed { chat, id } => {
+                if self.store.remove_message(&chat, &id) {
+                    self.schedule_save(cx);
+                }
+            }
+            WaEvent::ChatCleared { chat, deleted } => {
+                self.store.clear_chat(&chat, deleted);
+                if deleted && self.selected.as_deref() == Some(chat.as_str()) {
+                    self.selected = None;
+                    self.conversation = None;
+                }
+                self.schedule_save(cx);
+            }
             WaEvent::Profile { name, avatar } => {
                 self.store.set_profile(name, avatar);
                 self.schedule_save(cx);
@@ -533,7 +569,14 @@ impl Wpui {
                         None => media.unavailable = true,
                     }
                 }
-                if path.is_some() {
+                if let Some(file) = path.clone() {
+                    let needs_preview = self
+                        .store
+                        .media_mut(&chat, &id)
+                        .is_some_and(|m| matches!(m.kind, MediaKind::Gif | MediaKind::Video) && m.thumbnail.is_none());
+                    if needs_preview {
+                        self.make_video_preview(chat.clone(), id.clone(), file, cx);
+                    }
                     self.viewer_media_ready(&chat, &id, cx);
                 }
                 if let (true, Some(path)) = (open, path) {
@@ -547,6 +590,7 @@ impl Wpui {
             }
             WaEvent::SendFailed { chat, local_id, error } => {
                 eprintln!("wpui: send failed: {error}");
+                self.show_notice(format!("Not sent: {error}"), cx);
                 self.store.fail_sent(&chat, &local_id);
                 self.schedule_save(cx);
             }
@@ -667,7 +711,11 @@ impl Wpui {
                 return;
             };
             cx.background_executor()
-                .spawn(async move { Store::write(&snapshot.to_json()) })
+                .spawn(async move {
+                    if let Err(e) = snapshot.persist() {
+                        eprintln!("wpui: failed to save chats.db: {e}");
+                    }
+                })
                 .await;
         })
         .detach();
@@ -856,6 +904,7 @@ impl Wpui {
             self.wa.send(WaCommand::MarkRead { chat: jid.clone(), messages: receipts });
         }
         self.playing.borrow_mut().take();
+        self.gif_players.borrow_mut().clear();
         self.reaction_picker.borrow_mut().take();
         if self.group_panel.as_ref().is_some_and(|p| p.jid != jid) {
             self.group_panel = None;
@@ -919,6 +968,42 @@ impl Wpui {
         cx.notify();
     }
 
+    fn ask_delete(&mut self, _chat: &str, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        *self.reaction_picker.borrow_mut() = Some(Picker { id: id.to_string(), mode: PickerMode::Delete });
+        cx.notify();
+    }
+
+    /// Deletes a message here (and on your phone) or, for your own recent
+    /// messages, for everyone.
+    fn delete_message(&mut self, chat: &str, id: &str, everyone: bool, cx: &mut Context<Self>) {
+        self.reaction_picker.borrow_mut().take();
+        let Some(m) = self.store.message(chat, id).cloned() else { return };
+        // Not yet on the server: nothing to tell anyone, just drop it.
+        let sent = !m.id.starts_with("local-");
+        if everyone && sent {
+            self.store.mark_deleted(chat, id);
+            self.wa.send(WaCommand::DeleteForEveryone { chat: chat.to_string(), id: id.to_string() });
+        } else {
+            if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()).filter(|_| !m.from_me) {
+                let _ = std::fs::remove_file(file);
+            }
+            self.store.remove_message(chat, id);
+            if sent {
+                self.wa.send(WaCommand::DeleteForMe {
+                    chat: chat.to_string(),
+                    id: id.to_string(),
+                    from_me: m.from_me,
+                    sender_jid: m.sender_jid.clone(),
+                    timestamp: m.timestamp,
+                });
+            }
+        }
+        self.conversation_dirty = true;
+        self.chat_rows_dirty = true;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     fn toggle_reaction_picker(&mut self, _chat: &str, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let mut picker = self.reaction_picker.borrow_mut();
         *picker = if picker.as_ref().is_some_and(|p| p.id == id) {
@@ -959,6 +1044,9 @@ impl Wpui {
         // The mouse-down outside the grid already closed it: that was this click.
         let just_closed = self.composer_emoji_closed.take().is_some_and(|t| t.elapsed() < Duration::from_millis(300));
         self.composer_emoji = !self.composer_emoji && !just_closed;
+        if self.composer_emoji {
+            self.fetch_saved_stickers(cx);
+        }
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -1045,6 +1133,8 @@ impl Wpui {
                     }),
                     reactions: Vec::new(),
                     link: None,
+                    deleted: false,
+                    edited: false,
                 },
             );
             self.wa.send(WaCommand::SendMedia {
@@ -1056,6 +1146,98 @@ impl Wpui {
             });
         }
         fields::clear_area(&self.composer, window, cx);
+        self.chat_rows_dirty = true;
+        self.conversation_dirty = true;
+        self.jump_to_latest = true;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Stickers are tiny: fetch the ones the Stickers tab shows so the grid
+    /// fills in (most arrived without a file of their own).
+    fn fetch_saved_stickers(&mut self, cx: &mut Context<Self>) {
+        let kind = match self.composer_tab {
+            ComposerTab::Stickers => MediaKind::Sticker,
+            ComposerTab::Gifs => MediaKind::Gif,
+            ComposerTab::Emoji => return,
+        };
+        // A few at a time: a burst of downloads trips WhatsApp's rate limit.
+        let mut budget = 24;
+        for (chat, id, media) in self.store.saved_media(kind) {
+            match media.file.as_ref().filter(|f| f.exists()) {
+                None if !media.unavailable && budget > 0 => {
+                    if !self.downloading.contains(&(chat.clone(), id.clone())) {
+                        budget -= 1;
+                    }
+                    self.start_download(&chat, &id, &media);
+                }
+                // Downloaded GIF with no preview: grab its first frame.
+                Some(file) if kind == MediaKind::Gif && media.thumbnail.is_none() => {
+                    self.make_video_preview(chat, id, file.clone(), cx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Saves a video's first frame as its preview image (in the background).
+    fn make_video_preview(&mut self, chat: String, id: String, file: std::path::PathBuf, cx: &mut Context<Self>) {
+        if !self.previews_requested.insert((chat.clone(), id.clone())) {
+            return;
+        }
+        let dest = data::media_dir("thumbs", &chat).join(format!("{}-frame.jpg", data::file_stem(&id)));
+        cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_executor()
+                .spawn(async move {
+                    let jpeg = crate::video::first_frame_jpeg(&file)?;
+                    std::fs::write(&dest, jpeg).ok()?;
+                    Some(dest)
+                })
+                .await;
+            if let Some(path) = made {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(media) = this.store.media_mut(&chat, &id) {
+                        media.thumbnail = Some(path);
+                    }
+                    this.conversation_dirty = true;
+                    this.schedule_save(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Sends a GIF or sticker from the picker to the open chat.
+    fn send_saved(&mut self, media: Media, cx: &mut Context<Self>) {
+        let Some(jid) = self.selected.clone() else { return };
+        self.next_local_id += 1;
+        let local_id = format!("local-{}-{}", data::now(), self.next_local_id);
+        let label = if media.kind == MediaKind::Sticker { "Sticker" } else { "GIF" };
+        let mut echo = media.clone();
+        echo.caption = None;
+        echo.unavailable = false;
+        self.store.add_local(
+            &jid,
+            Message {
+                id: local_id.clone(),
+                text: label.to_string(),
+                timestamp: data::now(),
+                from_me: true,
+                delivery: Delivery::Pending,
+                sender_name: None,
+                sender_jid: None,
+                media: Some(echo),
+                quote: None,
+                reactions: Vec::new(),
+                link: None,
+                deleted: false,
+                edited: false,
+            },
+        );
+        self.wa.send(WaCommand::SendSaved { chat: jid, local_id, media });
+        self.composer_emoji = false;
         self.chat_rows_dirty = true;
         self.conversation_dirty = true;
         self.jump_to_latest = true;
@@ -1090,6 +1272,8 @@ impl Wpui {
                     text: q.text.clone(),
                 }),
                 reactions: Vec::new(),
+                deleted: false,
+                edited: false,
             },
         );
         self.wa.send(WaCommand::Send { chat: jid, local_id, text, quote });
@@ -1575,9 +1759,10 @@ impl Wpui {
                 let quick: Rc<Vec<SharedString>> =
                     Rc::new(self.store.quick_reactions().into_iter().map(SharedString::from).collect());
                 // Only rows near the viewport are built and measured.
-                list(conversation.list.clone(), move |ix, _, _| {
+                let gifs = self.gif_players.clone();
+                list(conversation.list.clone(), move |ix, window, _| {
                     let open = picker.borrow().clone();
-                    message_row(&rows[ix], &chat_jid, &view, open.as_ref(), &quick)
+                    message_row(&rows[ix], &chat_jid, &view, open.as_ref(), &quick, &gifs, window)
                 })
                     .size_full()
                     .into_any_element()
@@ -1586,11 +1771,13 @@ impl Wpui {
         };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .h_full()
             .min_w_0()
+            .child(self.render_wallpaper())
             .child(
                 div()
                     .flex()
@@ -1654,7 +1841,6 @@ impl Wpui {
                     .id("drop-zone")
                     .flex_1()
                     .min_h_0()
-                    .bg(theme::wallpaper())
                     .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(theme::accent_soft()))
                     .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
                         this.send_files(paths.paths().to_vec(), window, cx);
@@ -1664,6 +1850,26 @@ impl Wpui {
                     .children(self.render_emoji_grid(cx)),
             )
             .child(self.render_composer(&chat.jid, can_send, cx))
+    }
+
+    /// The chat background, under both the messages and the message box
+    /// (everything below the 64px header).
+    fn render_wallpaper(&self) -> impl IntoElement {
+        let image = self.settings.wallpaper_image.clone().filter(|p| p.exists());
+        div()
+            .absolute()
+            .top(px(64.))
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .bg(theme::wallpaper())
+            .when_some(image, |el, path| {
+                el.child(img(path).size_full().object_fit(ObjectFit::Cover))
+                    // Darken pictures in dark mode so bubbles stay readable.
+                    .when(theme::is_dark(), |el| {
+                        el.child(div().absolute().inset_0().bg(rgba(0x0000_0080)))
+                    })
+            })
     }
 
     /// The message box: a floating white card on the chat background, with
@@ -1770,9 +1976,92 @@ impl Wpui {
             .px(px(16.))
             .pt(px(4.))
             .pb(px(14.))
-            .bg(theme::wallpaper())
             .child(card)
             .child(send)
+    }
+
+    /// Your GIFs or stickers, gathered from every chat, as a tappable grid.
+    fn render_saved_media_grid(&self, cx: &mut Context<Self>) -> AnyElement {
+        let kind = if self.composer_tab == ComposerTab::Gifs { MediaKind::Gif } else { MediaKind::Sticker };
+        let items = self.store.saved_media(kind);
+        if items.is_empty() {
+            return div()
+                .h(px(300.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_6()
+                .text_sm()
+                .text_center()
+                .text_color(theme::text_secondary())
+                .child(if kind == MediaKind::Gif {
+                    "No GIFs yet. GIFs sent or received in your chats show up here."
+                } else {
+                    "No stickers yet. Stickers sent or received in your chats show up here."
+                })
+                .into_any_element();
+        }
+        let is_sticker = kind == MediaKind::Sticker;
+        div()
+            .id("saved-media")
+            .h(px(300.))
+            .p_2()
+            .overflow_y_scroll()
+            .child(div().flex().flex_wrap().gap_2().children(items.into_iter().enumerate().map(|(i, (_, _, media))| {
+                // Stickers show their own file (animated WebP); GIFs are videos,
+                // so they show their still preview with a GIF badge.
+                let preview = if is_sticker {
+                    media.file.clone().filter(|f| f.exists()).or(media.thumbnail.clone())
+                } else {
+                    media.thumbnail.clone()
+                };
+                let tile = div()
+                    .id(("saved", i))
+                    .relative()
+                    .size(px(100.))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .when(!is_sticker, |el| el.bg(theme::overlay_soft()))
+                    .hover(|s| s.bg(theme::overlay_hover()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(preview.clone(), |el, path| {
+                        el.child(
+                            img(path)
+                                .size_full()
+                                .object_fit(if is_sticker { ObjectFit::Contain } else { ObjectFit::Cover })
+                                .id(SharedString::from(format!("saved-img-{i}"))),
+                        )
+                    })
+                    // No picture yet (GIFs without a preview, stickers still
+                    // downloading): an icon rather than an empty box.
+                    .when(preview.is_none(), |el| {
+                        el.bg(theme::overlay_soft()).child(
+                            icon(if is_sticker { Icon::Sticker } else { Icon::Video }, px(26.))
+                                .text_color(theme::text_secondary()),
+                        )
+                    })
+                    .when(!is_sticker, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(4.))
+                                .left(px(4.))
+                                .px(px(4.))
+                                .rounded(px(3.))
+                                .bg(rgba(0x0000_0099))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xffffff))
+                                .child("GIF"),
+                        )
+                    })
+                    .tooltip(tip(if is_sticker { "Send sticker" } else { "Send GIF" }));
+                tile.on_click(cx.listener(move |this, _, _, cx| this.send_saved(media.clone(), cx)))
+            })))
+            .into_any_element()
     }
 
     /// The full emoji grid: for typing (docked bottom-left, by the message
@@ -1782,7 +2071,7 @@ impl Wpui {
         let picker = self.reaction_picker.borrow().clone();
         let typing = self.composer_emoji;
         let picker = match picker {
-            Some(p) if p.mode != PickerMode::Quick => Some(p),
+            Some(p) if matches!(p.mode, PickerMode::All | PickerMode::Customize) => Some(p),
             _ if typing => None,
             _ => return None,
         };
@@ -1797,8 +2086,36 @@ impl Wpui {
             .py_2()
             .border_b_1()
             .border_color(theme::divider())
+            .when(typing, |el| {
+                let tab = self.composer_tab;
+                let tab_button = |t: ComposerTab, label: &'static str| {
+                    div()
+                        .id(SharedString::from(format!("ctab-{label}")))
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_md()
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(tab == t, |el| el.bg(theme::overlay_hover()).text_color(theme::text_primary()))
+                        .when(tab != t, |el| el.text_color(theme::text_secondary()).hover(|s| s.bg(theme::overlay_soft())))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.composer_tab = t;
+                            this.fetch_saved_stickers(cx);
+                            cx.notify();
+                        }))
+                };
+                el.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(tab_button(ComposerTab::Emoji, "Emoji"))
+                        .child(tab_button(ComposerTab::Gifs, "GIFs"))
+                        .child(tab_button(ComposerTab::Stickers, "Stickers")),
+                )
+            })
             .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child(if typing {
-                "Emoji".to_string()
+                String::new()
             } else if customizing {
                 format!("Pick your quick reactions ({}/{})", quick.len(), crate::emoji::MAX_QUICK)
             } else {
@@ -1832,7 +2149,7 @@ impl Wpui {
                     .child(icon(Icon::X, px(16.)).text_color(theme::text_secondary()))
                     .on_click(cx.listener(|this, _, _, cx| this.close_reaction_picker(cx))),
             );
-        let sections = crate::emoji::CATEGORIES.iter().map(|(name, emojis)| {
+        let sections = crate::emoji::categories().iter().map(|(name, emojis)| {
             div()
                 .flex()
                 .flex_col()
@@ -1883,7 +2200,11 @@ impl Wpui {
                 .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_reaction_picker(cx)))
                 .child(header)
-                .child(div().id("emoji-grid").h(px(300.)).px_2().pb_2().overflow_y_scroll().children(sections))
+                .child(if typing && self.composer_tab != ComposerTab::Emoji {
+                    self.render_saved_media_grid(cx)
+                } else {
+                    div().id("emoji-grid").h(px(300.)).px_2().pb_2().overflow_y_scroll().children(sections).into_any_element()
+                })
                 .into_any_element(),
         )
     }
@@ -1935,15 +2256,25 @@ impl Focusable for Wpui {
 
 impl Render for Wpui {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::settings::ThemeMode;
-        let dark = match self.settings.theme {
-            ThemeMode::Light => false,
-            ThemeMode::Dark => true,
-            ThemeMode::System => {
-                matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark)
+        let system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let pack = self.settings.resolved_theme(system_dark);
+        theme::apply(pack, self.settings.wallpaper);
+        // Keep gpui-component Input/Switch/Textarea on the same light/dark
+        // family so their foreground isn't dark-on-dark (or light-on-light).
+        {
+            use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
+            let want_dark = pack.kind == theme::ThemeKind::Dark;
+            if cx.theme().mode.is_dark() != want_dark {
+                Theme::change(
+                    if want_dark { ThemeMode::Dark } else { ThemeMode::Light },
+                    Some(window),
+                    cx,
+                );
             }
-        };
-        theme::set(dark, self.settings.accent);
+        }
         window.set_rem_size(px(self.settings.text_size.rem()));
         self.refresh_chat_rows(cx);
         self.refresh_conversation();
@@ -2088,6 +2419,13 @@ struct ReplyDraft {
     color: Rgba,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComposerTab {
+    Emoji,
+    Gifs,
+    Stickers,
+}
+
 /// The reaction picker open on a message.
 #[derive(Clone, PartialEq)]
 struct Picker {
@@ -2103,6 +2441,35 @@ enum PickerMode {
     All,
     /// The full grid, choosing what goes in the quick bar.
     Customize,
+    /// "Delete this message?" in place of the hover buttons.
+    Delete,
+}
+
+/// Looping, silent players for GIFs in view: ((chat, id), player).
+type GifPlayers = Vec<((String, String), VideoPlayer)>;
+
+/// Keeps at most this many GIFs playing; the least recently drawn stop.
+const MAX_GIF_PLAYERS: usize = 12;
+
+/// The current frame of an inline GIF, starting its player if needed.
+fn gif_frame(
+    pool: &Rc<RefCell<GifPlayers>>,
+    chat: &str,
+    id: &str,
+    file: &std::path::Path,
+    window: &mut Window,
+) -> Option<objc2::rc::Retained<objc2_core_video::CVPixelBuffer>> {
+    let mut pool = pool.borrow_mut();
+    let pos = pool.iter().position(|((c, i), _)| c == chat && i == id);
+    let entry = match pos {
+        Some(pos) => pool.remove(pos),
+        None => ((chat.to_string(), id.to_string()), VideoPlayer::play(file, true)?),
+    };
+    pool.insert(0, entry);
+    pool.truncate(MAX_GIF_PLAYERS);
+    let frame = pool[0].1.frame();
+    window.request_animation_frame();
+    frame
 }
 
 /// An inline video and the message it belongs to.
@@ -2136,6 +2503,9 @@ impl ChatRow {
     fn new(chat: &Chat, store: &Store) -> Self {
         let last = chat.messages.last();
         let preview = match last {
+            Some(m) if m.deleted => {
+                if m.from_me { "You deleted this message".into() } else { "This message was deleted".into() }
+            }
             Some(m) if chat.is_group() && !m.from_me => match &m.sender_jid {
                 Some(jid) => {
                     let sender = store.sender_name(jid, m.sender_name.as_deref());
@@ -2178,6 +2548,10 @@ enum MessageRow {
         /// URL byte ranges in `text` (or the caption, for media).
         links: Vec<std::ops::Range<usize>>,
         preview: Option<PreviewRow>,
+        deleted: bool,
+        edited: bool,
+        /// Ours and recent enough (WhatsApp allows ~2.5 days) to delete for everyone.
+        can_revoke: bool,
         first_in_group: bool,
         /// Last of a run from the same sender: shows the time under it.
         last_in_group: bool,
@@ -2251,6 +2625,8 @@ struct MediaRow {
     /// Best image to show right now: the full file if downloaded, else the
     /// embedded thumbnail.
     preview: Option<PathBuf>,
+    /// The downloaded video of a GIF, for playing it inline.
+    gif_file: Option<PathBuf>,
     downloaded: bool,
     downloading: bool,
     unavailable: bool,
@@ -2299,6 +2675,7 @@ impl MediaRow {
         Self {
             kind: media.kind,
             preview,
+            gif_file: media.file.clone().filter(|_| downloaded && media.kind == MediaKind::Gif),
             downloaded,
             downloading,
             unavailable: media.unavailable,
@@ -2424,6 +2801,9 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(String, String)>, store: &St
             quote,
             reactions,
             links: data::find_links(&m.text),
+            deleted: m.deleted,
+            edited: m.edited,
+            can_revoke: m.from_me && data::now() - m.timestamp < 60 * 60 * 60,
             preview: m.link.as_ref().map(PreviewRow::new),
         });
     }
@@ -2436,6 +2816,8 @@ fn message_row(
     view: &WeakEntity<Wpui>,
     picker: Option<&Picker>,
     quick: &[SharedString],
+    gifs: &Rc<RefCell<GifPlayers>>,
+    window: &mut Window,
 ) -> AnyElement {
     let content: AnyElement = match row {
         MessageRow::Date(label) => date_chip(label).into_any_element(),
@@ -2453,9 +2835,49 @@ fn message_row(
             reactions,
             links,
             preview,
+            deleted,
+            edited,
+            can_revoke,
         } => {
             let from_me = *from_me;
             let (first, last) = (*first_in_group, *last_in_group);
+            if *deleted {
+                let label = if from_me { "You deleted this message" } else { "This message was deleted" };
+                return div()
+                    .px(px(64.))
+                    .py(px(1.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .when(from_me, |el| el.items_end())
+                            .when(first, |el| el.pt(px(8.)))
+                            .when_some(sender.clone().filter(|_| !from_me), |el, s| {
+                                el.child(sender_label(s).px(px(6.)).pb(px(3.)))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(13.))
+                                    .py(px(8.))
+                                    .rounded(px(18.))
+                                    .border_1()
+                                    .border_color(theme::divider())
+                                    .bg(theme::date_chip())
+                                    .text_sm()
+                                    .italic()
+                                    .text_color(theme::text_secondary())
+                                    .child(icon(Icon::Ban, px(14.)).text_color(theme::text_secondary()))
+                                    .child(label),
+                            )
+                            .when(last, |el| {
+                                el.child(div().px(px(6.)).pt(px(3.)).text_size(px(11.)).text_color(theme::text_secondary()).child(time.clone()))
+                            }),
+                    )
+                    .into_any_element();
+            }
             let fg = if from_me { rgb(0xffffff) } else { theme::text_primary() };
             let activate = {
                 let (view, chat, id) = (view.clone(), chat.to_string(), id.clone());
@@ -2514,8 +2936,25 @@ fn message_row(
                                 .overflow_hidden()
                                 .cursor_pointer()
                                 .on_click(activate)
-                                .child(media_image(m, id, m.width, m.height, true))
-                                .child(media_overlay(m)),
+                                .child(
+                                    match m.gif_file.as_ref().and_then(|f| gif_frame(gifs, chat, id, f, window)) {
+                                        Some(frame) => div()
+                                            .w(px(m.width))
+                                            .h(px(m.height))
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .child(
+                                                gpui::surface(gpui::SurfaceSource::Surface(frame.into()))
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                            .into_any_element(),
+                                        None => div()
+                                            .child(media_image(m, id, m.width, m.height, true))
+                                            .child(media_overlay(m))
+                                            .into_any_element(),
+                                    },
+                                ),
                         )
                         .when_some(caption, |el, caption| {
                             el.child(
@@ -2564,6 +3003,15 @@ fn message_row(
                     .children(quote_el.map(|q| q.mx(px(-6.)).mt(px(-3.))))
                     .when_some(preview.as_ref(), |el, p| el.child(preview_card(id, p, from_me)))
                     .child(div().text_sm().text_color(fg).child(rich_text(id, text, links, from_me)))
+                    .when(*edited, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.))
+                                .italic()
+                                .text_color(if from_me { rgba(0xffffff_b3) } else { theme::text_secondary() })
+                                .child("edited"),
+                        )
+                    })
                     .into_any_element(),
             };
 
@@ -2599,7 +3047,44 @@ fn message_row(
                     .hover(|s| s.bg(theme::overlay_hover()))
                     .child(icon(glyph, px(16.)).text_color(theme::text_secondary()))
             };
-            let toolbar = if let Some(mode) = picker_mode {
+            let toolbar = if picker_mode == Some(PickerMode::Delete) {
+                let view_out = view.clone();
+                let choice = |key: &'static str, label: &'static str, danger: bool, everyone: Option<bool>| {
+                    let (view, chat, id) = (view.clone(), chat.to_string(), id.clone());
+                    div()
+                        .id(SharedString::from(format!("{key}-{id}")))
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .text_color(if danger { theme::danger() } else { theme::text_secondary() })
+                        .hover(|s| s.bg(theme::overlay_hover()))
+                        .child(label)
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| match everyone {
+                                Some(everyone) => this.delete_message(&chat, &id, everyone, cx),
+                                None => this.close_reaction_picker(cx),
+                            });
+                        })
+                };
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .py(px(2.))
+                    .rounded_lg()
+                    .bg(theme::surface())
+                    .shadow_md()
+                    .on_mouse_down_out(move |_, _, cx| {
+                        let _ = view_out.update(cx, |this, cx| this.close_reaction_picker(cx));
+                    })
+                    .child(choice("del-me", "Delete for me", true, Some(false)))
+                    .when(*can_revoke, |el| el.child(choice("del-all", "Delete for everyone", true, Some(true))))
+                    .child(choice("del-cancel", "Cancel", false, None))
+            } else if let Some(mode) = picker_mode {
                 let close_on_click_out = {
                     let view = view.clone();
                     move |_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App| {
@@ -2664,6 +3149,11 @@ fn message_row(
                         quiet_button("reply", Icon::Reply)
                             .tooltip(tip("Reply"))
                             .on_click(call(|this, chat, id, window, cx| this.start_reply(chat, id, window, cx))),
+                    )
+                    .child(
+                        quiet_button("delete", Icon::Trash)
+                            .tooltip(tip("Delete"))
+                            .on_click(call(|this, chat, id, window, cx| this.ask_delete(chat, id, window, cx))),
                     )
                     .child(div().px_1().text_xs().text_color(theme::text_secondary()).child(time.clone()))
             };

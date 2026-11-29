@@ -57,6 +57,8 @@ icons! {
     Bell => "bell",
     HardDrive => "hard-drive",
     Palette => "palette",
+    Ban => "ban",
+    Trash => "trash",
     ChevronLeft => "chevron-left",
     ChevronRight => "chevron-right",
     Pause => "pause",

@@ -126,3 +126,27 @@ fn seconds(time: CMTime) -> f64 {
     let s = unsafe { time.seconds() };
     if s.is_finite() { s } else { 0.0 }
 }
+
+/// The first frame of a video as a JPEG, for previews of GIFs and videos that
+/// arrived without one. Runs off the main thread.
+#[allow(deprecated)]
+pub fn first_frame_jpeg(path: &Path) -> Option<Vec<u8>> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
+    use objc2_core_foundation::CGSize;
+
+    unsafe {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+        let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset);
+        generator.setAppliesPreferredTrackTransform(true);
+        generator.setMaximumSize(CGSize::new(320., 320.));
+        let image = generator
+            .copyCGImageAtTime_actualTime_error(kCMTimeZero, std::ptr::null_mut())
+            .ok()?;
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+        let data =
+            rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &NSDictionary::new())?;
+        Some(data.to_vec())
+    }
+}

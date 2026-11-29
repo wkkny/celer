@@ -15,13 +15,18 @@ pub(super) enum PaletteItem {
     Chat { jid: String },
     Contact { jid: String, name: String },
     Message { chat: String, id: String, snippet: String, timestamp: i64 },
+    /// Apply a built-in color theme.
+    Theme { id: String, name: String },
+    /// Follow macOS light/dark.
+    FollowSystem,
 }
 
 impl PaletteItem {
-    fn chat_jid(&self) -> &str {
+    fn chat_jid(&self) -> Option<&str> {
         match self {
-            PaletteItem::Chat { jid } | PaletteItem::Contact { jid, .. } => jid,
-            PaletteItem::Message { chat, .. } => chat,
+            PaletteItem::Chat { jid } | PaletteItem::Contact { jid, .. } => Some(jid),
+            PaletteItem::Message { chat, .. } => Some(chat),
+            PaletteItem::Theme { .. } | PaletteItem::FollowSystem => None,
         }
     }
 }
@@ -123,6 +128,31 @@ impl Wpui {
             results.extend(hits);
         }
 
+        // Color themes (VS Code–style): type "theme" / "color" or a pack name.
+        if !query.is_empty() {
+            let wants_themes = ["theme", "color", "colour", "color theme", "colour theme"]
+                .iter()
+                .any(|t| *t == query || t.starts_with(&query) || query.starts_with(t));
+            let mut themes = Vec::new();
+            if wants_themes
+                || ["follow system", "system", "follow"]
+                    .iter()
+                    .any(|t| *t == query || t.starts_with(&query))
+            {
+                themes.push(PaletteItem::FollowSystem);
+            }
+            for pack in theme::THEMES {
+                let name_l = pack.name.to_lowercase();
+                if wants_themes || name_l.contains(&query) || pack.id.contains(&query) {
+                    themes.push(PaletteItem::Theme {
+                        id: pack.id.to_string(),
+                        name: pack.name.to_string(),
+                    });
+                }
+            }
+            results.extend(themes);
+        }
+
         if let Some(p) = &mut self.palette {
             p.results = results;
             p.selected = 0;
@@ -145,14 +175,21 @@ impl Wpui {
         let Some(p) = &self.palette else { return };
         let Some(item) = p.results.get(index.unwrap_or(p.selected)).cloned() else { return };
         self.palette = None;
-        let jid = item.chat_jid().to_string();
         match item {
-            PaletteItem::Contact { .. } => self.start_chat(jid, window, cx),
-            PaletteItem::Chat { .. } => self.open_chat(jid, window, cx),
-            PaletteItem::Message { id, .. } => {
-                self.open_chat(jid, window, cx);
+            PaletteItem::Contact { jid, .. } => self.start_chat(jid, window, cx),
+            PaletteItem::Chat { jid } => self.open_chat(jid, window, cx),
+            PaletteItem::Message { chat, id, .. } => {
+                self.open_chat(chat, window, cx);
                 // Scroll once the conversation's rows exist.
                 self.pending_jump = Some(id);
+            }
+            PaletteItem::Theme { id, .. } => {
+                self.change_settings(cx, |s| s.set_theme(&id));
+                window.focus(&self.composer.read(cx).focus_handle(cx), cx);
+            }
+            PaletteItem::FollowSystem => {
+                self.change_settings(cx, |s| s.set_follow_system(true));
+                window.focus(&self.composer.read(cx).focus_handle(cx), cx);
             }
         }
         cx.notify();
@@ -173,6 +210,7 @@ impl Wpui {
                         PaletteItem::Chat { .. } => "Chats",
                         PaletteItem::Contact { .. } => "Start a chat",
                         PaletteItem::Message { .. } => "Messages",
+                        PaletteItem::Theme { .. } | PaletteItem::FollowSystem => "Color Theme",
                     };
                     let heading = (i == 0 || kind(&p.results[i - 1]) != kind(item)).then(|| kind(item));
                     (heading, item.clone())
@@ -183,11 +221,19 @@ impl Wpui {
         let selected = p.selected;
         let count = rows.len();
 
+        // Height follows result count (capped), so an empty / short list
+        // doesn't leave a tall empty slab under the rows.
+        const ROW_H: f32 = 58.;
+        const MAX_ROWS: usize = 8;
+        let visible = count.max(1).min(MAX_ROWS);
+        let results_h = px((visible as f32) * ROW_H + 8.);
         let list_el: AnyElement = if count == 0 {
             div()
-                .p_6()
+                .h(px(ROW_H + 8.))
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_sm()
-                .text_center()
                 .text_color(theme::text_secondary())
                 .child(if query.trim().is_empty() { "No chats yet" } else { "Nothing found" })
                 .into_any_element()
@@ -204,7 +250,7 @@ impl Wpui {
                             .flex()
                             .flex_col()
                             .w_full()
-                            .h(px(58.))
+                            .h(px(ROW_H))
                             .justify_end()
                             .px_2()
                             .when_some(*heading, |el, h| {
@@ -244,7 +290,7 @@ impl Wpui {
                     .collect()
             })
             .track_scroll(&self.palette_scroll)
-            .h(px((count.min(8) as f32) * 58. + 8.))
+            .h(results_h)
             .into_any_element()
         };
 
@@ -263,9 +309,18 @@ impl Wpui {
                 .inset_0()
                 .flex()
                 .justify_center()
+                // Don't stretch the card to the window height (default cross-axis
+                // stretch left a huge empty slab under the footer).
+                .items_start()
                 .pt(px(90.))
-                .bg(rgba(0x0b141a_40))
+                // Heavy dim so the empty-state copy behind ("…start messaging.")
+                // doesn't read as part of the palette.
+                .bg(rgba(0x000000_b3))
                 .occlude()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+                )
                 .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_palette(-1, cx)))
                 .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_palette(1, cx)))
                 .capture_action(cx.listener(|this, _: &Escape, window, cx| this.close_palette(window, cx)))
@@ -274,26 +329,45 @@ impl Wpui {
                         .flex()
                         .flex_col()
                         .w(px(600.))
-                        .max_h(px(560.))
+                        .min_w(px(600.))
+                        .max_w(px(600.))
                         .rounded_xl()
                         .bg(theme::surface())
                         .shadow_lg()
                         .overflow_hidden()
-                        .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_3()
                                 .h(px(56.))
+                                .flex_none()
                                 .px_4()
                                 .border_b_1()
                                 .border_color(theme::divider())
                                 .child(icon(Icon::Search, px(18.)).text_color(theme::text_secondary()))
-                                .child(div().flex_1().text_base().child(crate::fields::line(&self.palette_input)))
-                                .child(div().text_xs().px_2().rounded_md().bg(theme::search_bg()).text_color(theme::text_secondary()).child("esc")),
+                                // min_w_0: long queries must clip inside the field, not widen the modal.
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_base()
+                                        .child(crate::fields::line(&self.palette_input)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .px_2()
+                                        .rounded_md()
+                                        .bg(theme::search_bg())
+                                        .text_color(theme::text_secondary())
+                                        .child("esc"),
+                                ),
                         )
-                        .child(div().py_1().child(list_el))
+                        .child(div().flex_none().py_1().child(list_el))
                         .child(
                             div()
                                 .flex()
@@ -361,6 +435,25 @@ impl Wpui {
                     avatar: c.and_then(|c| c.avatar.clone()),
                 }
             }
+            PaletteItem::Theme { name, id } => {
+                let pack = theme::get(id);
+                RowData {
+                    title: format!("Color Theme: {name}").into(),
+                    subtitle: Some(id.clone().into()),
+                    trailing: None,
+                    initials: "Aa".into(),
+                    color: pack.map(|p| rgb(p.tokens.accent)).unwrap_or(theme::accent()),
+                    avatar: None,
+                }
+            }
+            PaletteItem::FollowSystem => RowData {
+                title: "Color Theme: Follow System".into(),
+                subtitle: Some("WhatsApp Light / Dark from macOS".into()),
+                trailing: None,
+                initials: "Aa".into(),
+                color: theme::accent(),
+                avatar: None,
+            },
         }
     }
 }

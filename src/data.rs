@@ -1,13 +1,15 @@
-//! Chat store: every chat and message WPUI has seen, persisted as JSON.
+//! Chat store: every chat and message WPUI has seen, persisted in SQLite.
 //!
 //! WhatsApp only sends chat history once, right after linking, so WPUI keeps
-//! its own copy in `~/Library/Application Support/wpui/chats.json`.
+//! its own copy in `~/Library/Application Support/wpui/chats.db`. An older
+//! `chats.json` is imported once on first launch after the switch.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Local, TimeZone};
 use gpui::{Rgba, rgb};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::wa::{HistoryChat, NameKind, WaMessage};
@@ -55,52 +57,95 @@ pub fn kind_for_path(path: &std::path::Path) -> MediaKind {
 }
 
 pub fn mime_for_path(path: &std::path::Path) -> String {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "mp4" | "m4v" => "video/mp4",
-        "mov" => "video/quicktime",
-        "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
-        "ogg" | "opus" => "audio/ogg",
-        "pdf" => "application/pdf",
-        "zip" => "application/zip",
-        "txt" | "md" => "text/plain",
-        "csv" => "text/csv",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "ppt" => "application/vnd.ms-powerpoint",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        _ => "application/octet-stream",
-    }
-    .to_string()
+    mime_guess::from_path(path).first_or_octet_stream().essence_str().to_string()
 }
 
 fn ext_for_mime(mime: &str) -> Option<&'static str> {
     let mime = mime.split(';').next()?.trim();
-    Some(match mime {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "video/3gpp" => "3gp",
-        "audio/ogg" => "ogg",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" => "m4a",
-        "audio/aac" => "aac",
-        "application/pdf" => "pdf",
-        _ => return None,
-    })
+    let exts = mime_guess::get_mime_extensions_str(mime)?;
+    // Prefer the short forms WhatsApp and macOS expect over obscure aliases
+    // (mime_guess lists "jfif" before "jpg", "mp4a" for audio/mp4, etc.).
+    const PREFERRED: &[&str] = &[
+        "jpg", "png", "webp", "gif", "mp4", "3gp", "mov", "ogg", "mp3", "m4a", "aac", "pdf",
+    ];
+    for preferred in PREFERRED {
+        if exts.iter().any(|e| e == preferred) {
+            return Some(preferred);
+        }
+    }
+    exts.first().copied()
 }
 
-fn store_path() -> PathBuf {
+fn db_path() -> PathBuf {
+    data_dir().join("chats.db")
+}
+
+fn json_legacy_path() -> PathBuf {
     data_dir().join("chats.json")
+}
+
+fn open_db() -> rusqlite::Result<Connection> {
+    let conn = Connection::open(db_path())?;
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY NOT NULL,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS contacts (
+            jid TEXT PRIMARY KEY NOT NULL,
+            saved TEXT,
+            push TEXT
+        );
+        CREATE TABLE IF NOT EXISTS aliases (
+            lid TEXT PRIMARY KEY NOT NULL,
+            pn TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chats (
+            jid TEXT PRIMARY KEY NOT NULL,
+            name TEXT,
+            push_name TEXT,
+            unread INTEGER NOT NULL DEFAULT 0,
+            avatar TEXT,
+            avatar_checked INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            chat_jid TEXT NOT NULL,
+            id TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (chat_jid, id),
+            FOREIGN KEY (chat_jid) REFERENCES chats(jid) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages(chat_jid, timestamp);
+        ",
+    )?;
+    Ok(conn)
+}
+
+fn path_to_text(path: Option<&Path>) -> Option<String> {
+    path.map(|p| p.to_string_lossy().into_owned())
+}
+
+fn text_to_path(text: Option<String>) -> Option<PathBuf> {
+    text.filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+fn meta_get(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+        .optional()
+}
+
+fn meta_set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +239,11 @@ pub struct Message {
     /// Preview the sender's app attached to a shared link.
     #[serde(default)]
     pub link: Option<LinkPreview>,
+    /// Deleted for everyone: shown as a placeholder, content gone.
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub edited: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -210,48 +260,34 @@ pub struct LinkPreview {
 /// Byte ranges of the URLs in `text` (http(s)://… and www.…), without
 /// trailing punctuation that belongs to the sentence.
 pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
-    let mut links = Vec::new();
-    let mut start = None;
-    let bytes = text.as_bytes();
-    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
-        if c.is_whitespace() {
-            if let Some(s) = start.take() {
-                let mut word = &text[s..i];
-                let lead = word.len() - word.trim_start_matches(['(', '<', '[', '"', '\'']).len();
-                word = &word[lead..];
-                let lower = word.to_ascii_lowercase();
-                if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
-                    let mut end = word.len();
-                    while end > 0 {
-                        let last = word[..end].chars().next_back().unwrap_or(' ');
-                        let unbalanced_paren = last == ')' && word[..end].matches('(').count() < word[..end].matches(')').count();
-                        if ".,!?;:'\"]}>".contains(last) || unbalanced_paren {
-                            end -= last.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    // Needs something after the scheme to be a link.
-                    if end > 8 || (lower.starts_with("www.") && end > 4) {
-                        links.push(s + lead..s + lead + end);
-                    }
-                }
-            }
-        } else if start.is_none() {
-            start = Some(i);
-        }
-    }
-    let _ = bytes;
-    links
+    let mut finder = linkify::LinkFinder::new();
+    finder.kinds(&[linkify::LinkKind::Url, linkify::LinkKind::Email]);
+    // Match `www.` and bare domains the way WhatsApp does, not only http(s).
+    finder.url_must_have_scheme(false);
+    finder
+        .links(text)
+        .map(|link| link.start()..link.end())
+        .collect()
 }
 
-/// What to open for a detected link (`www.` gets https).
+/// What to open for a detected link (`www.` / bare host get https; emails get mailto).
 pub fn link_target(url: &str) -> String {
-    if url.to_ascii_lowercase().starts_with("www.") { format!("https://{url}") } else { url.to_string() }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains('@') && !lower.contains("://") && !lower.starts_with("mailto:") {
+        format!("mailto:{url}")
+    } else if lower.starts_with("www.") || (!lower.contains("://") && !lower.starts_with("mailto:")) {
+        format!("https://{url}")
+    } else {
+        url.to_string()
+    }
 }
 
 /// `example.com` from a URL, for display.
 pub fn link_domain(url: &str) -> String {
+    let url = url.strip_prefix("mailto:").unwrap_or(url);
+    if url.contains('@') && !url.contains("://") {
+        return url.to_string();
+    }
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     rest.split(['/', '?', '#']).next().unwrap_or(rest).trim_start_matches("www.").to_string()
 }
@@ -288,6 +324,8 @@ impl From<WaMessage> for Message {
             quote: m.quote,
             reactions: m.reactions,
             link: m.link,
+            deleted: m.deleted,
+            edited: false,
         }
     }
 }
@@ -479,10 +517,23 @@ fn bare(jid: &str) -> String {
 
 impl Store {
     pub fn load() -> Self {
-        let mut store: Self = std::fs::read(store_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut store = if db_path().exists() {
+            Self::load_sqlite().unwrap_or_else(|e| {
+                eprintln!("wpui: failed to read chats.db: {e}");
+                Self::default()
+            })
+        } else if let Some(legacy) = Self::load_json_legacy() {
+            // One-shot import from the old monolithic JSON file.
+            if let Err(e) = legacy.persist() {
+                eprintln!("wpui: failed to migrate chats.json → chats.db: {e}");
+            } else {
+                let bak = json_legacy_path().with_extension("json.bak");
+                let _ = std::fs::rename(json_legacy_path(), bak);
+            }
+            legacy
+        } else {
+            Self::default()
+        };
         // Stores written before the contact book existed kept names on chats.
         for chat in store.chats.values().filter(|c| !c.is_group()) {
             let contact = store.contacts.entry(chat.jid.clone()).or_default();
@@ -496,21 +547,175 @@ impl Store {
         store
     }
 
-    /// Serializes on the caller's thread; write the bytes wherever is convenient.
-    pub fn to_json(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
+    fn load_json_legacy() -> Option<Self> {
+        let bytes = std::fs::read(json_legacy_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
-    pub fn write(bytes: &[u8]) {
-        let path = store_path();
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(tmp, path);
+    fn load_sqlite() -> rusqlite::Result<Self> {
+        let conn = open_db()?;
+        let mut store = Self::default();
+
+        if let Some(me) = meta_get(&conn, "me")? {
+            store.me = serde_json::from_str(&me).unwrap_or_default();
         }
+        store.me_name = meta_get(&conn, "me_name")?;
+        store.me_avatar = text_to_path(meta_get(&conn, "me_avatar")?);
+        if let Some(quick) = meta_get(&conn, "quick_reactions")? {
+            store.quick_reactions = serde_json::from_str(&quick).unwrap_or_default();
+        }
+
+        {
+            let mut stmt = conn.prepare("SELECT jid, saved, push FROM contacts")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Contact {
+                        saved: r.get(1)?,
+                        push: r.get(2)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (jid, contact) = row?;
+                store.contacts.insert(jid, contact);
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare("SELECT lid, pn FROM aliases")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (lid, pn) = row?;
+                store.aliases.insert(lid, pn);
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT jid, name, push_name, unread, avatar, avatar_checked FROM chats",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(Chat {
+                    jid: r.get(0)?,
+                    name: r.get(1)?,
+                    push_name: r.get(2)?,
+                    unread: r.get::<_, i64>(3)? as usize,
+                    avatar: text_to_path(r.get(4)?),
+                    avatar_checked: r.get(5)?,
+                    messages: Vec::new(),
+                    typing: false,
+                })
+            })?;
+            for row in rows {
+                let chat = row?;
+                store.chats.insert(chat.jid.clone(), chat);
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT chat_jid, payload FROM messages ORDER BY chat_jid, timestamp, id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (chat_jid, payload) = row?;
+                let Ok(message) = serde_json::from_str::<Message>(&payload) else {
+                    continue;
+                };
+                if let Some(chat) = store.chats.get_mut(&chat_jid) {
+                    chat.messages.push(message);
+                }
+            }
+        }
+
+        Ok(store)
+    }
+
+    /// Writes the whole store to `chats.db` in one transaction.
+    pub fn persist(&self) -> rusqlite::Result<()> {
+        let mut conn = open_db()?;
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            DELETE FROM messages;
+            DELETE FROM chats;
+            DELETE FROM contacts;
+            DELETE FROM aliases;
+            DELETE FROM meta;
+            ",
+        )?;
+
+        meta_set(&tx, "me", &serde_json::to_string(&self.me).unwrap_or_else(|_| "[]".into()))?;
+        if let Some(name) = &self.me_name {
+            meta_set(&tx, "me_name", name)?;
+        }
+        if let Some(path) = path_to_text(self.me_avatar.as_deref()) {
+            meta_set(&tx, "me_avatar", &path)?;
+        }
+        meta_set(
+            &tx,
+            "quick_reactions",
+            &serde_json::to_string(&self.quick_reactions).unwrap_or_else(|_| "[]".into()),
+        )?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO contacts(jid, saved, push) VALUES(?1, ?2, ?3)",
+            )?;
+            for (jid, contact) in &self.contacts {
+                stmt.execute(params![jid, contact.saved, contact.push])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare("INSERT INTO aliases(lid, pn) VALUES(?1, ?2)")?;
+            for (lid, pn) in &self.aliases {
+                stmt.execute(params![lid, pn])?;
+            }
+        }
+
+        {
+            let mut chat_stmt = tx.prepare(
+                "INSERT INTO chats(jid, name, push_name, unread, avatar, avatar_checked)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut msg_stmt = tx.prepare(
+                "INSERT INTO messages(chat_jid, id, timestamp, payload)
+                 VALUES(?1, ?2, ?3, ?4)",
+            )?;
+            for chat in self.chats.values() {
+                chat_stmt.execute(params![
+                    chat.jid,
+                    chat.name,
+                    chat.push_name,
+                    chat.unread as i64,
+                    path_to_text(chat.avatar.as_deref()),
+                    chat.avatar_checked,
+                ])?;
+                for message in &chat.messages {
+                    let payload = serde_json::to_string(message).unwrap_or_else(|_| "{}".into());
+                    msg_stmt.execute(params![chat.jid, message.id, message.timestamp, payload])?;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn clear() {
-        let _ = std::fs::remove_file(store_path());
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = db_path();
+            if !suffix.is_empty() {
+                let name = format!("{}{suffix}", path.file_name().and_then(|n| n.to_str()).unwrap_or("chats.db"));
+                path.set_file_name(name);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_file(json_legacy_path());
+        let _ = std::fs::remove_file(json_legacy_path().with_extension("json.bak"));
     }
 
     pub fn get(&self, jid: &str) -> Option<&Chat> {
@@ -598,6 +803,41 @@ impl Store {
 
     /// Forgets downloaded media files (they can be fetched again while the
     /// server still has them). Previews embedded in messages are kept.
+    /// GIFs or stickers seen in any chat, newest first, each once.
+    /// Returns (chat, message id, media) so missing files can be fetched.
+    pub fn saved_media(&self, kind: MediaKind) -> Vec<(String, String, Media)> {
+        let mut found: Vec<(i64, (&str, &str), &Media)> = self
+            .chats
+            .values()
+            .flat_map(|c| c.messages.iter().map(move |m| (c.jid.as_str(), m)))
+            .filter(|(_, m)| !m.deleted)
+            .filter_map(|(chat, m)| {
+                m.media.as_ref().filter(|media| media.kind == kind).map(|media| (m.timestamp, (chat, m.id.as_str()), media))
+            })
+            // Sendable: we have the file, or the CDN reference to forward.
+            // Sendable: we have the file, or a CDN reference not yet known to
+            // have expired.
+            .filter(|(_, _, media)| {
+                media.file.as_ref().is_some_and(|f| f.exists()) || (media.source.is_some() && !media.unavailable)
+            })
+            .collect();
+        found.sort_by_key(|(ts, _, _)| std::cmp::Reverse(*ts));
+        let mut seen = std::collections::HashSet::new();
+        found
+            .into_iter()
+            .filter(|(_, _, media)| {
+                let key = media
+                    .source
+                    .as_ref()
+                    .map(|s| s.file_sha256.clone())
+                    .unwrap_or_else(|| media.file.as_ref().map(|f| f.to_string_lossy().as_bytes().to_vec()).unwrap_or_default());
+                seen.insert(key)
+            })
+            .map(|(_, (chat, id), media)| (chat.to_string(), id.to_string(), media.clone()))
+            .take(120)
+            .collect()
+    }
+
     pub fn forget_downloads(&mut self) {
         for chat in self.chats.values_mut() {
             for m in &mut chat.messages {
@@ -840,6 +1080,60 @@ impl Store {
             message.reactions.push(Reaction { sender, emoji: emoji.to_string() });
         }
         true
+    }
+
+    /// "Delete for everyone": keep a placeholder, drop everything else
+    /// (including any downloaded file).
+    pub fn mark_deleted(&mut self, chat: &str, id: &str) -> bool {
+        let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == id)) else {
+            return false;
+        };
+        if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()) {
+            let _ = std::fs::remove_file(file);
+        }
+        if let Some(thumb) = m.media.as_ref().and_then(|media| media.thumbnail.clone()) {
+            let _ = std::fs::remove_file(thumb);
+        }
+        m.deleted = true;
+        m.text.clear();
+        m.media = None;
+        m.link = None;
+        m.quote = None;
+        m.reactions.clear();
+        true
+    }
+
+    /// "Delete for me" elsewhere: the message disappears entirely.
+    pub fn remove_message(&mut self, chat: &str, id: &str) -> bool {
+        let Some(c) = self.chats.get_mut(chat) else { return false };
+        let before = c.messages.len();
+        c.messages.retain(|m| m.id != id);
+        c.messages.len() != before
+    }
+
+    pub fn edit_message(&mut self, chat: &str, id: &str, text: String) -> bool {
+        let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == id)) else {
+            return false;
+        };
+        if m.deleted {
+            return false;
+        }
+        match &mut m.media {
+            Some(media) => media.caption = Some(text.clone()),
+            None => m.link = None,
+        }
+        m.text = text;
+        m.edited = true;
+        true
+    }
+
+    pub fn clear_chat(&mut self, chat: &str, delete: bool) {
+        if delete {
+            self.chats.remove(chat);
+        } else if let Some(c) = self.chats.get_mut(chat) {
+            c.messages.clear();
+            c.unread = 0;
+        }
     }
 
     pub fn message(&self, chat: &str, id: &str) -> Option<&Message> {

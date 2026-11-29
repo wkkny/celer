@@ -38,6 +38,8 @@ pub struct WaMessage {
     pub quote: Option<Quote>,
     pub reactions: Vec<Reaction>,
     pub link: Option<LinkPreview>,
+    /// Deleted for everyone before we saw it (history).
+    pub deleted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +101,14 @@ pub enum WaEvent {
     Notice(String),
     /// The group invite link, fetched on request.
     InviteLink { link: String },
+    /// A message was deleted for everyone.
+    Deleted { chat: String, id: String },
+    /// A message was edited by its sender.
+    Edited { chat: String, id: String, text: String },
+    /// "Delete for me" on another device: drop the message here too.
+    Removed { chat: String, id: String },
+    /// A chat was cleared (messages gone) or deleted on another device.
+    ChatCleared { chat: String, deleted: bool },
     /// `sender` reacted to `target` (empty `emoji`: reaction removed).
     Reaction { chat: String, target: String, sender: String, emoji: String },
     Sent { chat: String, local_id: String, id: String },
@@ -108,6 +118,12 @@ pub enum WaEvent {
 #[derive(Debug)]
 pub enum WaCommand {
     Send { chat: String, local_id: String, text: String, quote: Option<QuoteTarget> },
+    /// Send a GIF or sticker we already have (from any chat).
+    SendSaved { chat: String, local_id: String, media: Media },
+    /// Delete a message only on our devices (synced to the phone).
+    DeleteForMe { chat: String, id: String, from_me: bool, sender_jid: Option<String>, timestamp: i64 },
+    /// Delete one of our messages for everyone.
+    DeleteForEveryone { chat: String, id: String },
     /// Upload a file and send it as a photo, video or document.
     SendMedia {
         chat: String,
@@ -436,6 +452,36 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
                 Err(e) => notice(events, format!("That didn't work: {e}")).await,
             }
         }
+        WaCommand::SendSaved { chat, local_id, media } => {
+            let event = match send_saved(client, &chat, media).await {
+                Ok(id) => WaEvent::Sent { chat, local_id, id },
+                Err(error) => WaEvent::SendFailed { chat, local_id, error },
+            };
+            let _ = events.send(event).await;
+        }
+        WaCommand::DeleteForMe { chat, id, from_me, sender_jid, timestamp } => {
+            let Ok(jid) = chat.parse::<Jid>() else { return };
+            let participant = sender_jid.and_then(|s| s.parse::<Jid>().ok());
+            if let Err(e) = client
+                .chat_actions()
+                .delete_message_for_me(&jid, participant.as_ref(), &id, from_me, true, Some(timestamp))
+                .await
+            {
+                notice(events, format!("Deleted here, but couldn't sync to your phone: {e}")).await;
+            }
+        }
+        WaCommand::DeleteForEveryone { chat, id } => {
+            let Ok(jid) = chat.parse::<Jid>() else { return };
+            match client
+                .revoke_message(jid, id.clone(), whatsapp_rust::send::RevokeType::Sender)
+                .await
+            {
+                Ok(()) => {
+                    let _ = events.send(WaEvent::Deleted { chat, id }).await;
+                }
+                Err(e) => notice(events, format!("Couldn't delete for everyone: {e}")).await,
+            }
+        }
         WaCommand::React { chat, target, emoji } => {
             let Ok(jid) = chat.parse::<Jid>() else { return };
             let key = message_key(client, &jid, &target);
@@ -506,7 +552,9 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
         Event::Messages(_) => {
             let mut out = Vec::new();
             for m in event.messages() {
-                if let Some(reaction) = live_reaction(client, &m.info, &m.message).await {
+                if let Some(change) = live_protocol(client, &m.info, &m.message).await {
+                    let _ = events.send(change).await;
+                } else if let Some(reaction) = live_reaction(client, &m.info, &m.message).await {
                     let _ = events.send(reaction).await;
                 } else if let Some(msg) = convert_live(client, &m.info, &m.message).await {
                     out.push(msg);
@@ -565,6 +613,12 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
             let path = fetch_avatar(client, &chat).await;
             Some(WaEvent::Avatar { chat, path })
         }
+        Event::DeleteMessageForMeUpdate(d) => Some(WaEvent::Removed {
+            chat: chat_key(client, &d.chat_jid).await,
+            id: d.message_id.clone(),
+        }),
+        Event::ClearChatUpdate(c) => Some(WaEvent::ChatCleared { chat: chat_key(client, &c.jid).await, deleted: false }),
+        Event::DeleteChatUpdate(c) => Some(WaEvent::ChatCleared { chat: chat_key(client, &c.jid).await, deleted: true }),
         Event::PushNameUpdate(p) => {
             let names = vec![(p.jid.to_non_ad_string(), p.new_push_name.clone())];
             debug_names("push-update", &names);
@@ -1096,6 +1150,97 @@ fn link_preview(message: &wa::Message, chat: &str, id: &str) -> Option<LinkPrevi
     Some(LinkPreview { url, title, description, thumbnail })
 }
 
+/// Sends a GIF or sticker from the library: re-uploads our copy when we have
+/// one, otherwise forwards it by its existing CDN reference (like WhatsApp's
+/// forward, no upload).
+async fn send_saved(client: &Client, chat: &str, media: Media) -> Result<String, String> {
+    use whatsapp_rust::upload::UploadOptions;
+    use whatsapp_rust::wacore::download::MediaType;
+
+    let jid = chat.parse::<Jid>().map_err(|e| format!("invalid chat id: {e}"))?;
+    let is_sticker = media.kind == MediaKind::Sticker;
+    let mut file = media.file.clone().filter(|f| f.exists());
+    // Never forward a bare CDN reference: if it has expired, the recipient
+    // gets a broken message. Fetch it first; if that fails, send nothing.
+    if file.is_none() {
+        let source = media.source.clone().ok_or("This one is no longer available")?;
+        let ext = if is_sticker { "webp" } else { "mp4" };
+        let hash: String = source.file_sha256.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        let dest = data::media_dir("files", "saved").join(format!("{hash}.{ext}"));
+        file = Some(
+            download(client, media.kind, source, dest)
+                .await
+                .ok_or("That one has expired on WhatsApp's servers and can't be sent")?,
+        );
+    }
+    // (url, direct_path, media_key, file_enc_sha256, file_sha256, file_length, key_timestamp)
+    let reference = match file {
+        Some(path) => {
+            let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+            let kind = if is_sticker { MediaType::Sticker } else { MediaType::Video };
+            let up = client.upload(bytes, kind, UploadOptions::default()).await.map_err(|e| format!("upload failed: {e}"))?;
+            (
+                Some(up.url),
+                up.direct_path,
+                up.media_key.to_vec(),
+                up.file_enc_sha256.to_vec(),
+                up.file_sha256.to_vec(),
+                up.file_length,
+                Some(up.media_key_timestamp),
+            )
+        }
+        None => {
+            let s = media.source.clone().ok_or("this one is no longer available")?;
+            (None, s.direct_path, s.media_key, s.file_enc_sha256, s.file_sha256, s.file_length, None)
+        }
+    };
+    let (url, direct_path, media_key, file_enc_sha256, file_sha256, file_length, key_ts) = reference;
+    let thumbnail = match &media.thumbnail {
+        Some(p) => tokio::fs::read(p).await.ok(),
+        None => None,
+    };
+    let message = if is_sticker {
+        wa::Message {
+            sticker_message: MessageField::some(wa::message::StickerMessage {
+                url,
+                direct_path: Some(direct_path),
+                media_key: Some(media_key),
+                file_enc_sha256: Some(file_enc_sha256),
+                file_sha256: Some(file_sha256),
+                file_length: Some(file_length),
+                media_key_timestamp: key_ts,
+                mimetype: Some(media.mimetype.clone().unwrap_or_else(|| "image/webp".into())),
+                width: media.width,
+                height: media.height,
+                png_thumbnail: thumbnail,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    } else {
+        wa::Message {
+            video_message: MessageField::some(wa::message::VideoMessage {
+                url,
+                direct_path: Some(direct_path),
+                media_key: Some(media_key),
+                file_enc_sha256: Some(file_enc_sha256),
+                file_sha256: Some(file_sha256),
+                file_length: Some(file_length),
+                media_key_timestamp: key_ts,
+                mimetype: Some(media.mimetype.clone().unwrap_or_else(|| "video/mp4".into())),
+                gif_playback: Some(true),
+                seconds: media.seconds,
+                width: media.width,
+                height: media.height,
+                jpeg_thumbnail: thumbnail,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    };
+    client.send_message(jid, message).await.map(|s| s.message_id).map_err(|e| e.to_string())
+}
+
 /// Reply metadata of a message: which message it quotes, by whom, and a
 /// one-line rendering of the quoted content.
 fn quote_of(message: &wa::Message) -> Option<Quote> {
@@ -1168,6 +1313,26 @@ fn message_key(client: &Client, chat: &Jid, target: &QuoteTarget) -> wa::Message
         from_me: Some(target.from_me),
         id: Some(target.id.clone()),
         participant: participant.flatten(),
+    }
+}
+
+/// Deletions and edits arrive as protocol messages pointing at the original.
+async fn live_protocol(client: &Client, info: &MessageInfo, message: &wa::Message) -> Option<WaEvent> {
+    use wa::message::protocol_message::Type;
+    let p = message.get_base_message().protocol_message.as_option()?;
+    let target = p.key.as_option()?.id.clone()?;
+    let src = &info.source;
+    if !wanted_chat(&src.chat) {
+        return None;
+    }
+    let chat = chat_key(client, &src.chat).await;
+    match p.r#type {
+        Some(Type::REVOKE) => Some(WaEvent::Deleted { chat, id: target }),
+        Some(Type::MESSAGE_EDIT) => {
+            let text = p.edited_message.as_option().map(quoted_label)?;
+            Some(WaEvent::Edited { chat, id: target, text })
+        }
+        _ => None,
     }
 }
 
@@ -1296,6 +1461,7 @@ async fn convert_live(client: &Client, info: &MessageInfo, message: &wa::Message
         quote: quote_of(message),
         reactions: Vec::new(),
         link,
+        deleted: false,
     })
 }
 
@@ -1319,11 +1485,43 @@ async fn convert_history(
 
         let mut messages = Vec::new();
         let mut late_reactions = Vec::new();
+        let mut late_revokes: Vec<String> = Vec::new();
         for item in &conv.messages {
             let Some(info) = item.message.as_option() else { continue };
             let Some(key) = info.key.as_option() else { continue };
-            let Some(message) = info.message.as_option() else { continue };
+            let Some(message) = info.message.as_option() else {
+                // Deleted for everyone before linking: a stub with no body.
+                if info.message_stub_type == Some(wa::web_message_info::StubType::REVOKE)
+                    && let Some(id) = key.id.clone()
+                {
+                    let from_me = key.from_me.unwrap_or(false);
+                    messages.push(WaMessage {
+                        chat: chat.clone(),
+                        id,
+                        from_me,
+                        text: String::new(),
+                        timestamp: info.message_timestamp.unwrap_or(0) as i64,
+                        delivery: Delivery::Read,
+                        sender_name: None,
+                        sender_jid: if is_group && !from_me { key.participant.clone() } else { None },
+                        sender_alias: None,
+                        media: None,
+                        quote: None,
+                        reactions: Vec::new(),
+                        link: None,
+                        deleted: true,
+                    });
+                }
+                continue;
+            };
             let Some(id) = key.id.clone() else { continue };
+            if let Some(p) = message.get_base_message().protocol_message.as_option() {
+                use wa::message::protocol_message::Type;
+                if let (Some(Type::REVOKE), Some(target)) = (p.r#type, p.key.as_option().and_then(|k| k.id.clone())) {
+                    late_revokes.push(target);
+                }
+                continue;
+            }
             if let Some(r) = message.get_base_message().reaction_message.as_option() {
                 if let Some(target) = r.key.as_option().and_then(|k| k.id.clone()) {
                     let sender = if key.from_me == Some(true) {
@@ -1380,7 +1578,14 @@ async fn convert_history(
                 quote: quote_of(message),
                 reactions,
                 link,
+                deleted: false,
             });
+        }
+        // Messages deleted for everyone: keep a placeholder, drop the content.
+        for target in late_revokes {
+            if let Some(m) = messages.iter_mut().find(|m| m.id == target) {
+                m.deleted = true;
+            }
         }
         // Reactions sent as their own messages apply to earlier ones.
         for (target, sender, emoji) in late_reactions {

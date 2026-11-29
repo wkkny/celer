@@ -1,7 +1,7 @@
 //! Settings: account, notifications, storage and appearance.
 
 use super::*;
-use crate::settings::{Settings, TextSize, ThemeMode};
+use crate::settings::{Settings, TextSize};
 use gpui_kit::component::input::Escape;
 use gpui_kit::component::switch::Switch;
 
@@ -40,7 +40,10 @@ fn measure() -> StorageUsage {
         media: dir_size(&root.join("media").join("files")),
         thumbs: dir_size(&root.join("media").join("thumbs")),
         avatars: dir_size(&root.join("avatars")),
-        chats: std::fs::metadata(root.join("chats.json")).map(|m| m.len()).unwrap_or(0),
+        chats: ["chats.db", "chats.db-wal", "chats.db-shm"]
+            .iter()
+            .map(|f| std::fs::metadata(root.join(f)).map(|m| m.len()).unwrap_or(0))
+            .sum(),
         session,
     }
 }
@@ -77,11 +80,11 @@ impl Wpui {
     }
 
     /// Applies and saves a settings change.
-    fn change_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
-        let before = (self.settings.theme, self.settings.accent);
+    pub(super) fn change_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        let before = (self.settings.theme_id.clone(), self.settings.follow_system);
         f(&mut self.settings);
         self.settings.save();
-        if before != (self.settings.theme, self.settings.accent) {
+        if before != (self.settings.theme_id.clone(), self.settings.follow_system) {
             // Cached rows hold some colours; rebuild them.
             self.conversation = None;
             self.chat_rows_dirty = true;
@@ -101,6 +104,49 @@ impl Wpui {
         self.editing_name = false;
         window.focus(&self.settings_focus, cx);
         cx.notify();
+    }
+
+    fn choose_wallpaper_image(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Use as wallpaper".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(src) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                // Keep our own copy so moving or deleting the original is fine.
+                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_lowercase();
+                if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif") {
+                    this.show_notice("Pick a JPEG, PNG, WebP or GIF image", cx);
+                    return;
+                }
+                // A fresh name each time: GPUI caches images by path.
+                let dir = data::data_dir();
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for e in entries.flatten() {
+                        if e.file_name().to_string_lossy().starts_with("wallpaper-") {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                }
+                let dest = dir.join(format!("wallpaper-{}.{ext}", data::now()));
+                match std::fs::copy(&src, &dest) {
+                    Ok(_) => this.change_settings(cx, |s| s.wallpaper_image = Some(dest)),
+                    Err(e) => this.show_notice(format!("Couldn't use that image: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn remove_wallpaper_image(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.settings.wallpaper_image.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        self.change_settings(cx, |_| {});
     }
 
     pub(super) fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -335,40 +381,64 @@ impl Wpui {
                     })),
             ));
 
-        let theme_choice = |mode: ThemeMode, label: &'static str| {
-            segment(("theme", mode as usize), label, s.theme == mode)
-                .on_click(cx.listener(move |this, _, _, cx| this.change_settings(cx, |s| s.theme = mode)))
-        };
         let size_choice = |size: TextSize, label: &'static str| {
             segment(("size", size as usize), label, s.text_size == size)
                 .on_click(cx.listener(move |this, _, _, cx| this.change_settings(cx, |s| s.text_size = size)))
         };
+        let follow_system = s.follow_system;
+        let active_id = s.theme_id.clone();
+        let theme_list = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .pb_3()
+            .children(theme::THEMES.iter().enumerate().map(|(i, pack)| {
+                let selected = !follow_system && active_id == pack.id;
+                let id = pack.id;
+                let name = pack.name;
+                let t = pack.tokens;
+                div()
+                    .id(("color-theme", i))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(theme::accent_soft()).border_1().border_color(theme::accent()))
+                    .when(!selected, |el| el.hover(|s| s.bg(theme::row_hover())))
+                    .child(
+                        div()
+                            .flex()
+                            .overflow_hidden()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::divider())
+                            .child(div().size(px(14.)).bg(rgb(t.sidebar_bg)))
+                            .child(div().size(px(14.)).bg(rgb(t.surface)))
+                            .child(div().size(px(14.)).bg(rgb(t.accent)))
+                            .child(div().size(px(14.)).bg(rgb(t.page_bg))),
+                    )
+                    .child(div().flex_1().text_sm().child(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change_settings(cx, |s| s.set_theme(id))
+                    }))
+            }));
         let appearance = section("Appearance")
             .child(row(
-                "Theme",
-                None,
-                segmented()
-                    .child(theme_choice(ThemeMode::System, "System"))
-                    .child(theme_choice(ThemeMode::Light, "Light"))
-                    .child(theme_choice(ThemeMode::Dark, "Dark")),
+                "Follow system",
+                Some("Use WhatsApp Light or Dark when macOS switches."),
+                Switch::new("follow-system")
+                    .checked(s.follow_system)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.change_settings(cx, |s| s.set_follow_system(*checked))
+                    })),
             ))
-            .child(row(
-                "Accent colour",
-                None,
-                div().flex().gap_2().children(theme::ACCENTS.iter().enumerate().map(|(i, (name, color, _))| {
-                    let selected = s.accent == i;
-                    div()
-                        .id(("accent", i))
-                        .size(px(26.))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(rgb(*color))
-                        .border_2()
-                        .border_color(if selected { theme::text_primary() } else { gpui::transparent_black().into() })
-                        .tooltip(tip(*name))
-                        .on_click(cx.listener(move |this, _, _, cx| this.change_settings(cx, |s| s.accent = i)))
-                })),
-            ))
+            .child(subheading("Color theme"))
+            .child(theme_list)
             .child(row(
                 "Text size",
                 None,
@@ -376,7 +446,75 @@ impl Wpui {
                     .child(size_choice(TextSize::Small, "Small"))
                     .child(size_choice(TextSize::Default, "Default"))
                     .child(size_choice(TextSize::Large, "Large")),
-            ));
+            ))
+            .child(subheading("Chat wallpaper"))
+            .child({
+                let using_image = s.wallpaper_image.as_ref().is_some_and(|p| p.exists());
+                let image_tile = div()
+                    .id("wallpaper-image")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(56.))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(if using_image { theme::accent() } else { theme::divider() })
+                    .bg(theme::page_bg())
+                    .tooltip(tip(if using_image { "Change picture" } else { "Use a picture…" }))
+                    .when_some(s.wallpaper_image.clone().filter(|p| p.exists()), |el, path| {
+                        el.child(img(path).size_full().object_fit(ObjectFit::Cover))
+                    })
+                    .when(!using_image, |el| el.child(icon(Icon::Image, px(20.)).text_color(theme::text_secondary())))
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_wallpaper_image(cx)));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .px_4()
+                    .pb_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(theme::WALLPAPERS.iter().enumerate().map(|(i, (name, _, _))| {
+                                let selected = !using_image && s.wallpaper == i;
+                                div()
+                                    .id(("wallpaper", i))
+                                    .size(px(56.))
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .bg(theme::wallpaper_preset(i))
+                                    .border_2()
+                                    .border_color(if selected { theme::accent() } else { theme::divider() })
+                                    .tooltip(tip(*name))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(path) = this.settings.wallpaper_image.take() {
+                                            let _ = std::fs::remove_file(path);
+                                        }
+                                        this.change_settings(cx, |s| s.wallpaper = i)
+                                    }))
+                            }))
+                            .child(image_tile),
+                    )
+                    .when(using_image, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("Pictures are dimmed in dark mode so messages stay readable.")
+                                .child(
+                                    button("remove-wallpaper", "Remove picture", false)
+                                        .on_click(cx.listener(|this, _, _, cx| this.remove_wallpaper_image(cx))),
+                                ),
+                        )
+                    })
+            });
 
         let tab = self.settings_tab;
         let (title, content) = match tab {
