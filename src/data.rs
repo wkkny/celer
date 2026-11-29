@@ -127,12 +127,6 @@ pub enum MediaKind {
     Location,
 }
 
-impl MediaKind {
-    /// Small enough to fetch as soon as the chat is opened.
-    pub fn auto_download(self) -> bool {
-        matches!(self, MediaKind::Image | MediaKind::Sticker | MediaKind::Gif)
-    }
-}
 
 /// What the WhatsApp CDN needs to hand back (and decrypt) a media file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -425,6 +419,11 @@ pub struct Store {
     /// Our own JIDs.
     #[serde(default)]
     me: Vec<String>,
+    /// Our own display name and profile picture.
+    #[serde(default)]
+    me_name: Option<String>,
+    #[serde(default)]
+    me_avatar: Option<PathBuf>,
     /// The emoji in the quick reaction bar, in order (empty: defaults).
     #[serde(default)]
     quick_reactions: Vec<String>,
@@ -597,6 +596,27 @@ impl Store {
         }
     }
 
+    /// Forgets downloaded media files (they can be fetched again while the
+    /// server still has them). Previews embedded in messages are kept.
+    pub fn forget_downloads(&mut self) {
+        for chat in self.chats.values_mut() {
+            for m in &mut chat.messages {
+                if let Some(media) = &mut m.media {
+                    media.file = None;
+                }
+            }
+        }
+    }
+
+    /// Forgets cached profile pictures so they're fetched again.
+    pub fn forget_avatars(&mut self) {
+        for chat in self.chats.values_mut() {
+            chat.avatar = None;
+            chat.avatar_checked = 0;
+        }
+        self.me_avatar = None;
+    }
+
     pub fn has_chats(&self) -> bool {
         !self.chats.is_empty()
     }
@@ -683,6 +703,25 @@ impl Store {
         }
         self.quick_reactions = quick;
         true
+    }
+
+    pub fn set_profile(&mut self, name: String, avatar: Option<PathBuf>) {
+        if !name.trim().is_empty() {
+            self.me_name = Some(name);
+        }
+        if avatar.is_some() {
+            self.me_avatar = avatar;
+        }
+    }
+
+    /// (name, phone number, picture) of the linked account.
+    pub fn profile(&self) -> (Option<String>, Option<String>, Option<PathBuf>) {
+        let phone = self
+            .me
+            .iter()
+            .find_map(|j| j.strip_suffix("@s.whatsapp.net"))
+            .map(|n| format!("+{n}"));
+        (self.me_name.clone(), phone, self.me_avatar.clone().filter(|p| p.exists()))
     }
 
     pub fn set_me(&mut self, jids: Vec<String>) {

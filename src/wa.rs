@@ -64,6 +64,8 @@ pub enum WaEvent {
     Connected,
     /// Our own JIDs (phone number, private id), to recognise ourselves.
     Me(Vec<String>),
+    /// Our own display name and profile picture.
+    Profile { name: String, avatar: Option<PathBuf> },
     Disconnected,
     LoggedOut,
     Messages(Vec<WaMessage>),
@@ -126,6 +128,8 @@ pub enum WaCommand {
     FetchAvatars(Vec<String>),
     /// Unlink this computer from the WhatsApp account.
     Logout,
+    /// Change our display name (what others see).
+    SetPushName(String),
     /// Fetch and decrypt a media file into `dest`.
     Download { chat: String, id: String, kind: MediaKind, source: MediaSource, dest: PathBuf },
 }
@@ -444,6 +448,13 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
                 Err(e) => eprintln!("wpui: reaction failed: {e}"),
             }
         }
+        WaCommand::SetPushName(name) => match client.profile().set_push_name(&name).await {
+            Ok(()) => {
+                let _ = events.send(WaEvent::Profile { name, avatar: None }).await;
+                notice(events, "Name updated".into()).await;
+            }
+            Err(e) => notice(events, format!("Couldn't change your name: {e}")).await,
+        },
         WaCommand::Logout => {
             // Emits `LoggedOut` and disconnects; `run` then wipes the session
             // and starts over with a fresh QR code.
@@ -487,6 +498,7 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
             spawn_group_names(Arc::clone(client), events.clone());
             let me = [client.pn(), client.lid()].into_iter().flatten().map(|j| j.to_non_ad_string()).collect();
             let _ = events.send(WaEvent::Me(me)).await;
+            spawn_profile(Arc::clone(client), events.clone());
             Some(WaEvent::Connected)
         }
         Event::Disconnected(_) => Some(WaEvent::Disconnected),
@@ -688,6 +700,17 @@ fn debug_names(source: &str, names: &[(String, String)]) {
             let _ = writeln!(f, "{source}\t{who}\t{name}");
         }
     }
+}
+
+/// Our own name and picture, for the sidebar footer.
+fn spawn_profile(client: Arc<Client>, events: Sender<WaEvent>) {
+    tokio::spawn(async move {
+        let avatar = match client.pn() {
+            Some(pn) => fetch_avatar(&client, &pn.to_non_ad_string()).await,
+            None => None,
+        };
+        let _ = events.send(WaEvent::Profile { name: client.push_name(), avatar }).await;
+    });
 }
 
 fn spawn_group_names(client: Arc<Client>, events: Sender<WaEvent>) {

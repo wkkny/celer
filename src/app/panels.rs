@@ -192,6 +192,7 @@ impl Wpui {
             .child(
                 div()
                     .id("picker-back")
+                    .tooltip(tip_key("Back", "Esc"))
                     .p_1()
                     .rounded_full()
                     .cursor_pointer()
@@ -427,6 +428,7 @@ impl Wpui {
                     .child(
                         div()
                             .id("close-panel")
+                            .tooltip(tip("Close group info"))
                             .p_1()
                             .rounded_full()
                             .cursor_pointer()
@@ -465,6 +467,7 @@ impl Wpui {
                     .when(me_admin || !info.announce, |el| {
                         el.child(
                             small_icon_button("edit-subject", Icon::Pencil)
+                                .tooltip(tip("Rename group"))
                                 .on_click(cx.listener(|this, _, window, cx| this.start_edit(EditField::Subject, window, cx))),
                         )
                     })
@@ -498,7 +501,8 @@ impl Wpui {
                     .child(div().text_xs().text_color(theme::text_secondary()).child("Description"))
                     .when(editing != Some(EditField::Description), |el| {
                         el.child(
-                            small_icon_button("edit-description", Icon::Pencil).on_click(
+                            small_icon_button("edit-description", Icon::Pencil)
+                                .tooltip(tip("Edit description")).on_click(
                                 cx.listener(|this, _, window, cx| this.start_edit(EditField::Description, window, cx)),
                             ),
                         )
@@ -563,7 +567,7 @@ impl Wpui {
                         div()
                             .px_2()
                             .rounded_md()
-                            .bg(rgb(0xe7fce3))
+                            .bg(theme::accent_soft())
                             .text_xs()
                             .text_color(theme::accent_dark())
                             .child(if m.creator { "Owner" } else { "Admin" }),
@@ -582,7 +586,8 @@ impl Wpui {
                             .opacity(0.)
                             .group_hover(row_group.clone(), |s| s.opacity(1.))
                             .child(
-                                small_icon_button(SharedString::from(format!("pr-{}", m.jid)), Icon::Shield).on_click(
+                                small_icon_button(SharedString::from(format!("pr-{}", m.jid)), Icon::Shield)
+                                    .tooltip(tip(if admin { "Dismiss as admin" } else { "Make group admin" })).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         let action = if admin {
                                             GroupAction::Demote(promote.clone())
@@ -595,6 +600,7 @@ impl Wpui {
                             )
                             .child(
                                 small_icon_button(SharedString::from(format!("rm-{}", m.jid)), Icon::UserMinus)
+                                    .tooltip(tip("Remove from group"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.group_action(GroupAction::Remove(remove.clone()), cx)
                                     })),
@@ -645,9 +651,9 @@ impl Wpui {
                     .mb_4()
                     .bg(theme::sidebar_bg())
                     .cursor_pointer()
-                    .text_color(rgb(0xdc2626))
-                    .hover(|s| s.bg(rgb(0xfef2f2)))
-                    .child(icon(Icon::LogOut, px(18.)).text_color(rgb(0xdc2626)))
+                    .text_color(theme::danger())
+                    .hover(|s| s.bg(theme::danger_soft()))
+                    .child(icon(Icon::LogOut, px(18.)).text_color(theme::danger()))
                     .child(leave_label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let Some(panel) = &mut this.group_panel else { return };
@@ -767,7 +773,8 @@ fn edit_row(input: Entity<TextInput>, cx: &mut Context<Wpui>) -> impl IntoElemen
         .child(div().flex_1().child(field_box(input)))
         .child(
             small_icon_button("commit-edit", Icon::Check)
+                .tooltip(tip_key("Save", "⏎"))
                 .on_click(cx.listener(|this, _, _, cx| this.commit_edit(cx))),
         )
-        .child(small_icon_button("cancel-edit", Icon::X).on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))))
+        .child(small_icon_button("cancel-edit", Icon::X).tooltip(tip_key("Cancel", "Esc")).on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))))
 }

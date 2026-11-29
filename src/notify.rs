@@ -100,7 +100,7 @@ pub fn init() -> Receiver<String> {
 }
 
 /// Posts a message notification, grouped per chat.
-pub fn show(chat: &str, title: &str, body: &str) {
+pub fn show(chat: &str, title: &str, body: &str, sound: bool) {
     if !is_bundled() {
         // Bare binary: a plain notification is better than none.
         let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
@@ -113,7 +113,9 @@ pub fn show(chat: &str, title: &str, body: &str) {
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
     content.setThreadIdentifier(&NSString::from_str(chat));
-    content.setSound(Some(&UNNotificationSound::defaultSound()));
+    if sound {
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+    }
     let key = NSString::from_str(CHAT_KEY);
     let value = NSString::from_str(chat);
     let info: Retained<NSDictionary<NSString, AnyObject>> =

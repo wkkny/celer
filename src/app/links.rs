@@ -30,7 +30,7 @@ impl PreviewRow {
 }
 
 fn link_color(on_accent: bool) -> Rgba {
-    if on_accent { rgb(0xffffff) } else { rgb(0x027eb5) }
+    if on_accent { rgb(0xffffff) } else { theme::link() }
 }
 
 /// Message text with its links coloured, underlined and clickable.
@@ -62,7 +62,7 @@ pub(super) fn preview_card(id: &str, p: &PreviewRow, on_accent: bool) -> impl In
     let (bg, title_color, detail_color) = if on_accent {
         (rgba(0xffffff_26), rgb(0xffffff), rgba(0xffffff_cc))
     } else {
-        (rgba(0x0000_000d), theme::text_primary(), theme::text_secondary())
+        (theme::overlay_soft(), theme::text_primary(), theme::text_secondary())
     };
     let url = p.url.to_string();
     div()
@@ -200,7 +200,7 @@ impl Wpui {
                                             .text_sm()
                                             .child(l.title.clone().unwrap_or_else(|| data::link_domain(&l.url))),
                                     )
-                                    .child(div().truncate().text_xs().text_color(rgb(0x027eb5)).child(l.url.clone()))
+                                    .child(div().truncate().text_xs().text_color(theme::link()).child(l.url.clone()))
                                     .child(
                                         div()
                                             .truncate()
@@ -212,6 +212,7 @@ impl Wpui {
                             .child(
                                 div()
                                     .id(("copy-link", ix))
+                                    .tooltip(tip("Copy link"))
                                     .p_1()
                                     .rounded_md()
                                     .opacity(0.)
@@ -255,6 +256,7 @@ impl Wpui {
                         .child(
                             div()
                                 .id("close-links")
+                                .tooltip(tip("Close links"))
                                 .p_1()
                                 .rounded_full()
                                 .cursor_pointer()

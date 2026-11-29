@@ -218,7 +218,7 @@ impl Wpui {
                                     .px_2()
                                     .rounded_md()
                                     .cursor_pointer()
-                                    .when(ix == selected, |el| el.bg(rgb(0xe7fce3)))
+                                    .when(ix == selected, |el| el.bg(theme::accent_soft()))
                                     .when(ix != selected, |el| el.hover(|s| s.bg(theme::row_hover())))
                                     .child(avatar_from(d.initials.clone(), d.color, d.avatar.clone(), 30.))
                                     .child(
@@ -272,7 +272,7 @@ impl Wpui {
                         .w(px(600.))
                         .max_h(px(560.))
                         .rounded_xl()
-                        .bg(rgb(0xffffff))
+                        .bg(theme::surface())
                         .shadow_lg()
                         .overflow_hidden()
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))

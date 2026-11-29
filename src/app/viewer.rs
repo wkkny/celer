@@ -192,6 +192,7 @@ impl Wpui {
                 stage = stage.child(
                     div()
                         .id("viewer-video")
+                        .tooltip(tip_key("Play / pause", "Space"))
                         .size_full()
                         .cursor_pointer()
                         .child(gpui::surface(frame).size_full().object_fit(ObjectFit::Contain))
@@ -251,6 +252,7 @@ impl Wpui {
                 el.child(
                     div().absolute().left_4().top_0().bottom_0().flex().items_center().child(
                         round_button("viewer-prev", Icon::ChevronLeft)
+                            .tooltip(tip_key("Previous", "←"))
                             .bg(rgba(0xffffff_1a))
                             .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))),
                     ),
@@ -260,6 +262,7 @@ impl Wpui {
                 el.child(
                     div().absolute().right_4().top_0().bottom_0().flex().items_center().child(
                         round_button("viewer-next", Icon::ChevronRight)
+                            .tooltip(tip_key("Next", "→"))
                             .bg(rgba(0xffffff_1a))
                             .on_click(cx.listener(|this, _, _, cx| this.step(1, cx))),
                     ),
@@ -275,6 +278,7 @@ impl Wpui {
                 .w(px(560.))
                 .child(
                     round_button("viewer-play", if playing { Icon::Pause } else { Icon::Play })
+                        .tooltip(tip_key(if playing { "Pause" } else { "Play" }, "Space"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx))),
                 )
                 .child(
@@ -321,10 +325,12 @@ impl Wpui {
                         .child(div().text_sm().text_color(dim).child(format!("{} / {}", v.index + 1, v.items.len())))
                         .child(
                             round_button("viewer-save", Icon::Download)
+                                .tooltip(tip("Save to Downloads"))
                                 .on_click(cx.listener(|this, _, _, cx| this.save_current(cx))),
                         )
                         .child(
                             round_button("viewer-close", Icon::X)
+                                .tooltip(tip_key("Close", "Esc"))
                                 .on_click(cx.listener(|this, _, window, cx| this.close_viewer(window, cx))),
                         ),
                 )

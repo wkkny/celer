@@ -15,6 +15,8 @@ A native macOS desktop client for your WhatsApp account, built in Rust with [GPU
 - **Sending:** text, emoji picker, replies, photos/videos/documents via 📎 or drag-and-drop
 - **Groups:** create groups, start new chats, group info with members and admin badges, rename, edit the description, add/remove members, promote/demote admins, invite link, leave
 - **Notifications:** macOS notifications for new messages (click to open the chat), unread count on the Dock icon
+- **Settings (⌘,):** edit your WhatsApp name, notification options, storage usage with cache clearing and auto-download toggles, Light / Dark / System theme, accent colour, text size
+- **Accessibility:** tooltips with keyboard shortcuts on every icon-only button
 
 Chats are stored locally in `~/Library/Application Support/wpui/` (chat store, media cache, WhatsApp session).
 
@@ -34,6 +36,7 @@ Requires Rust 1.94+ (edition 2024) on macOS. GPUI's `runtime_shaders` feature is
 | Keys | Action |
 | --- | --- |
 | ⌘K | Search everything |
+| ⌘, | Settings |
 | ⌘⌫ / ⌥⌫ | Delete the previous word |
 | ⌥← / ⌥→ | Move by word |
 | Esc | Cancel a reply, close pickers and panels |
@@ -51,8 +54,11 @@ Requires Rust 1.94+ (edition 2024) on macOS. GPUI's `runtime_shaders` feature is
 | `src/app/viewer.rs` | Full-window media viewer |
 | `src/app/palette.rs` | ⌘K search |
 | `src/app/links.rs` | Clickable links, preview cards, Links panel |
+| `src/app/settings_page.rs` | Settings modal |
+| `src/settings.rs` | Preferences, saved as `settings.json` |
+| `src/tooltip.rs` | Hover tooltips |
 | `src/video.rs` | Inline video via AVFoundation into a GPUI surface |
 | `src/notify.rs` | macOS notifications and Dock badge |
 | `src/text_input.rs` | Single-line text field (adapted from GPUI's `input` example) |
-| `src/emoji.rs`, `src/icons.rs`, `src/theme.rs` | Emoji set, embedded SVG icons, colours |
+| `src/emoji.rs`, `src/icons.rs`, `src/theme.rs` | Emoji set, embedded SVG icons, light/dark palettes and accents |
 | `scripts/bundle.sh` | Builds and signs `WPUI.app` |

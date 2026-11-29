@@ -1,0 +1,586 @@
+//! Settings: account, notifications, storage and appearance.
+
+use super::*;
+use crate::settings::{Settings, TextSize, ThemeMode};
+
+gpui::actions!(wpui, [OpenSettings]);
+
+/// Disk used by WPUI, measured when Settings opens.
+#[derive(Clone, Default)]
+pub(super) struct StorageUsage {
+    pub media: u64,
+    pub thumbs: u64,
+    pub avatars: u64,
+    pub chats: u64,
+    pub session: u64,
+}
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+        })
+        .sum()
+}
+
+fn measure() -> StorageUsage {
+    let root = data::data_dir();
+    let session = ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"]
+        .iter()
+        .map(|f| std::fs::metadata(root.join(f)).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    StorageUsage {
+        media: dir_size(&root.join("media").join("files")),
+        thumbs: dir_size(&root.join("media").join("thumbs")),
+        avatars: dir_size(&root.join("avatars")),
+        chats: std::fs::metadata(root.join("chats.json")).map(|m| m.len()).unwrap_or(0),
+        session,
+    }
+}
+
+impl Wpui {
+    pub(super) fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(window, cx);
+            return;
+        }
+        self.settings_open = true;
+        self.palette = None;
+        self.editing_name = false;
+        window.focus(&self.settings_focus);
+        self.refresh_storage(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        window.focus(&self.composer.focus_handle(cx));
+        cx.notify();
+    }
+
+    fn refresh_storage(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let usage = cx.background_executor().spawn(async { measure() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.storage = Some(usage);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Applies and saves a settings change.
+    fn change_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        let before = (self.settings.theme, self.settings.accent);
+        f(&mut self.settings);
+        self.settings.save();
+        if before != (self.settings.theme, self.settings.accent) {
+            // Cached rows hold some colours; rebuild them.
+            self.conversation = None;
+            self.chat_rows_dirty = true;
+        }
+        cx.notify();
+    }
+
+    fn edit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.store.profile().0.unwrap_or_default();
+        self.name_input.update(cx, |n, cx| n.set_text(name, cx));
+        self.editing_name = true;
+        window.focus(&self.name_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    pub(super) fn cancel_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_name = false;
+        window.focus(&self.settings_focus);
+        cx.notify();
+    }
+
+    pub(super) fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            self.show_notice("Your name can't be empty", cx);
+            return;
+        }
+        if Some(&name) != self.store.profile().0.as_ref() {
+            self.wa.send(WaCommand::SetPushName(name.clone()));
+            // Show it straight away; the server confirms with a notice.
+            self.store.set_profile(name, None);
+        }
+        self.cancel_name(window, cx);
+    }
+
+    fn clear_media(&mut self, cx: &mut Context<Self>) {
+        let _ = std::fs::remove_dir_all(data::data_dir().join("media").join("files"));
+        self.store.forget_downloads();
+        self.conversation = None;
+        self.schedule_save(cx);
+        self.show_notice("Downloaded media cleared", cx);
+        self.refresh_storage(cx);
+    }
+
+    fn clear_avatars(&mut self, cx: &mut Context<Self>) {
+        let _ = std::fs::remove_dir_all(data::data_dir().join("avatars"));
+        self.store.forget_avatars();
+        self.avatars_requested.clear();
+        self.chat_rows_dirty = true;
+        self.schedule_save(cx);
+        self.request_avatars();
+        self.show_notice("Profile pictures will be downloaded again", cx);
+        self.refresh_storage(cx);
+    }
+
+    pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.settings;
+        let (name, phone, picture) = self.store.profile();
+
+        let account = section("Account")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .px_4()
+                    .py_4()
+                    .child(avatar_from(
+                        name.as_deref().unwrap_or("You").chars().take(1).collect::<String>().to_uppercase().into(),
+                        theme::accent(),
+                        picture,
+                        64.,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_xs().text_color(theme::text_secondary()).child("Your name"))
+                            .child(if self.editing_name {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_1()
+                                            .h(px(36.))
+                                            .px_3()
+                                            .rounded_md()
+                                            .bg(theme::page_bg())
+                                            .border_1()
+                                            .border_color(theme::accent())
+                                            .child(self.name_input.clone()),
+                                    )
+                                    .child(
+                                        icon_button("save-name", Icon::Check, theme::accent_dark())
+                                            .tooltip(tip_key("Save", "⏎"))
+                                            .on_click(cx.listener(|this, _, window, cx| this.save_name(window, cx))),
+                                    )
+                                    .child(
+                                        icon_button("cancel-name", Icon::X, theme::text_secondary())
+                                            .tooltip(tip_key("Cancel", "Esc"))
+                                            .on_click(cx.listener(|this, _, window, cx| this.cancel_name(window, cx))),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(36.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_base()
+                                            .text_color(theme::text_primary())
+                                            .child(name.clone().unwrap_or_else(|| "Your name".into())),
+                                    )
+                                    .child(
+                                        icon_button("edit-name", Icon::Pencil, theme::text_secondary())
+                                            .tooltip(tip("Edit your name"))
+                                            .on_click(cx.listener(|this, _, window, cx| this.edit_name(window, cx))),
+                                    )
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("This is what people see when you message them."),
+                            ),
+                    ),
+            )
+            .child(row("Phone number", None, div().text_sm().text_color(theme::text_secondary()).child(phone.unwrap_or_default())))
+            .child(row(
+                "This computer",
+                Some("Linked to your phone as a WhatsApp linked device."),
+                div()
+                    .id("settings-logout")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(theme::danger())
+                    .when(self.confirm_logout, |el| el.bg(theme::danger_soft()))
+                    .when(!self.confirm_logout, |el| el.hover(|s| s.bg(theme::danger_soft())))
+                    .child(if self.confirm_logout { "Click again to log out" } else { "Log out" })
+                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
+            ));
+
+        let notifications = section("Notifications")
+            .child(row(
+                "Message notifications",
+                Some("When WPUI is in the background or the chat isn't open."),
+                toggle("set-notify", s.notifications).on_click(cx.listener(|this, _, _, cx| {
+                    this.change_settings(cx, |s| s.notifications = !s.notifications)
+                })),
+            ))
+            .child(row(
+                "Sound",
+                None,
+                toggle("set-sound", s.notification_sound).on_click(cx.listener(|this, _, _, cx| {
+                    this.change_settings(cx, |s| s.notification_sound = !s.notification_sound)
+                })),
+            ))
+            .child(row(
+                "Show message text",
+                Some("Off shows \"New message\" instead, for privacy."),
+                toggle("set-preview", s.notification_preview).on_click(cx.listener(|this, _, _, cx| {
+                    this.change_settings(cx, |s| s.notification_preview = !s.notification_preview)
+                })),
+            ));
+
+        let usage = self.storage.clone();
+        let size = |n: Option<u64>| n.map(format_size).unwrap_or_else(|| "…".into());
+        let storage = section("Storage")
+            .child(row(
+                "Downloaded media",
+                Some("Photos, videos, stickers and files you've opened."),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_sm().text_color(theme::text_secondary()).child(size(usage.as_ref().map(|u| u.media))))
+                    .child(button("clear-media", "Clear", false).on_click(cx.listener(|this, _, _, cx| this.clear_media(cx)))),
+            ))
+            .child(row(
+                "Profile pictures",
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_sm().text_color(theme::text_secondary()).child(size(usage.as_ref().map(|u| u.avatars))))
+                    .child(button("clear-avatars", "Clear", false).on_click(cx.listener(|this, _, _, cx| this.clear_avatars(cx)))),
+            ))
+            .child(row(
+                "Message previews",
+                Some("Small previews that come inside messages; kept so chats still show them."),
+                div().text_sm().text_color(theme::text_secondary()).child(size(usage.as_ref().map(|u| u.thumbs))),
+            ))
+            .child(row(
+                "Chat history and login",
+                None,
+                div()
+                    .text_sm()
+                    .text_color(theme::text_secondary())
+                    .child(size(usage.as_ref().map(|u| u.chats + u.session))),
+            ))
+            .child(subheading("Download automatically"))
+            .child(row(
+                "Photos",
+                None,
+                toggle("auto-photos", s.auto_photos)
+                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.auto_photos = !s.auto_photos))),
+            ))
+            .child(row(
+                "Stickers",
+                None,
+                toggle("auto-stickers", s.auto_stickers)
+                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.auto_stickers = !s.auto_stickers))),
+            ))
+            .child(row(
+                "GIFs",
+                Some("Videos and documents always wait for a click."),
+                toggle("auto-gifs", s.auto_gifs)
+                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.auto_gifs = !s.auto_gifs))),
+            ));
+
+        let theme_choice = |mode: ThemeMode, label: &'static str| {
+            segment(("theme", mode as usize), label, s.theme == mode)
+                .on_click(cx.listener(move |this, _, _, cx| this.change_settings(cx, |s| s.theme = mode)))
+        };
+        let size_choice = |size: TextSize, label: &'static str| {
+            segment(("size", size as usize), label, s.text_size == size)
+                .on_click(cx.listener(move |this, _, _, cx| this.change_settings(cx, |s| s.text_size = size)))
+        };
+        let appearance = section("Appearance")
+            .child(row(
+                "Theme",
+                None,
+                segmented()
+                    .child(theme_choice(ThemeMode::System, "System"))
+                    .child(theme_choice(ThemeMode::Light, "Light"))
+                    .child(theme_choice(ThemeMode::Dark, "Dark")),
+            ))
+            .child(row(
+                "Accent colour",
+                None,
+                div().flex().gap_2().children(theme::ACCENTS.iter().enumerate().map(|(i, (name, color, _))| {
+                    let selected = s.accent == i;
+                    div()
+                        .id(("accent", i))
+                        .size(px(26.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(rgb(*color))
+                        .border_2()
+                        .border_color(if selected { theme::text_primary() } else { gpui::transparent_black().into() })
+                        .tooltip(tip(*name))
+                        .on_click(cx.listener(move |this, _, _, cx| this.change_settings(cx, |s| s.accent = i)))
+                })),
+            ))
+            .child(row(
+                "Text size",
+                None,
+                segmented()
+                    .child(size_choice(TextSize::Small, "Small"))
+                    .child(size_choice(TextSize::Default, "Default"))
+                    .child(size_choice(TextSize::Large, "Large")),
+            ));
+
+        let tab = self.settings_tab;
+        let (title, content) = match tab {
+            SettingsTab::Account => ("Account", account),
+            SettingsTab::Notifications => ("Notifications", notifications),
+            SettingsTab::Storage => ("Storage", storage),
+            SettingsTab::Appearance => ("Appearance", appearance),
+        };
+        let nav_item = |t: SettingsTab, glyph: Icon, label: &'static str| {
+            let selected = tab == t;
+            div()
+                .id(("settings-tab", t as usize))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py(px(6.))
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .when(selected, |el| el.bg(theme::overlay_hover()).text_color(theme::text_primary()))
+                .when(!selected, |el| el.text_color(theme::text_secondary()).hover(|s| s.bg(theme::overlay_soft())))
+                .child(icon(glyph, px(16.)).text_color(if selected { theme::accent_dark() } else { theme::text_secondary() }))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings_tab = t;
+                    this.editing_name = false;
+                    cx.notify();
+                }))
+        };
+
+        // A modal over the dimmed app: sections on the left, the chosen one
+        // on the right. No header bar: the title lives in the sidebar.
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x0b141a_66))
+            .occlude()
+            .child(
+                div()
+                    .id("settings")
+                    .track_focus(&self.settings_focus)
+                    .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" && !this.editing_name {
+                            this.close_settings(window, cx);
+                        }
+                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_settings(window, cx)))
+                    .flex()
+                    .w(px(760.))
+                    .h(px(520.))
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::divider())
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .w(px(200.))
+                            .flex_none()
+                            .p_2()
+                            .bg(theme::page_bg())
+                            .border_r_1()
+                            .border_color(theme::divider())
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_2()
+                                    .pb_3()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("Settings"),
+                            )
+                            .child(nav_item(SettingsTab::Account, Icon::User, "Account"))
+                            .child(nav_item(SettingsTab::Notifications, Icon::Bell, "Notifications"))
+                            .child(nav_item(SettingsTab::Storage, Icon::HardDrive, "Storage"))
+                            .child(nav_item(SettingsTab::Appearance, Icon::Palette, "Appearance")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_none()
+                                    .pl(px(18.))
+                                    .pr_2()
+                                    .pt_2()
+                                    .pb_1()
+                                    .child(div().flex_1().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
+                                    .child(
+                                        div()
+                                            .id("close-settings")
+                                            .p(px(6.))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::overlay_hover()))
+                                            .tooltip(tip_key("Close settings", "Esc"))
+                                            .child(icon(Icon::X, px(16.)).text_color(theme::text_secondary()))
+                                            .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
+                                    ),
+                            )
+                            .child(div().id("settings-scroll").flex_1().overflow_y_scroll().pb_3().child(content)),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SettingsTab {
+    #[default]
+    Account,
+    Notifications,
+    Storage,
+    Appearance,
+}
+
+// ---------------------------------------------------------------- controls
+
+fn section(_title: &'static str) -> gpui::Div {
+    div().flex().flex_col()
+}
+
+fn subheading(text: &'static str) -> impl IntoElement {
+    div().px_4().pt_4().pb_2().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme::text_secondary()).child(text)
+}
+
+/// A settings row: label (and optional detail) on the left, control on the right.
+fn row(label: &'static str, detail: Option<&'static str>, control: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_4()
+        .px_4()
+        .py_3()
+        // No background of its own (the card's rounded one shows through)
+        // and the divider on top: GPUI clips to the card's rectangle, not its
+        // rounded corners, so anything at the bottom edge pokes out.
+        .border_t_1()
+        .border_color(theme::divider())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().text_color(theme::text_primary()).child(label))
+                .when_some(detail, |el, d| el.child(div().text_xs().text_color(theme::text_secondary()).child(d))),
+        )
+        .child(control)
+}
+
+fn toggle(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .w(px(40.))
+        .h(px(24.))
+        .p(px(2.))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(if on { theme::accent() } else { theme::disabled() })
+        .when(on, |el| el.justify_end())
+        .child(div().size(px(20.)).rounded_full().bg(rgb(0xffffff)).shadow_sm())
+}
+
+fn segmented() -> gpui::Div {
+    div().flex().p(px(2.)).gap(px(2.)).rounded_lg().bg(theme::search_bg())
+}
+
+fn segment(id: impl Into<gpui::ElementId>, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .text_sm()
+        .cursor_pointer()
+        .when(selected, |el| el.bg(theme::surface()).shadow_sm().text_color(theme::text_primary()))
+        .when(!selected, |el| el.text_color(theme::text_secondary()).hover(|s| s.text_color(theme::text_primary())))
+        .child(label)
+}
+
+fn icon_button(id: &'static str, glyph: Icon, color: Rgba) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(30.))
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::overlay_hover()))
+        .child(icon(glyph, px(16.)).text_color(color))
+}
+
+fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .text_sm()
+        .cursor_pointer()
+        .when(primary, |el| el.bg(theme::accent()).text_color(rgb(0xffffff)).hover(|s| s.bg(theme::accent_dark())))
+        .when(!primary, |el| {
+            el.bg(theme::search_bg()).text_color(theme::text_primary()).hover(|s| s.bg(theme::divider()))
+        })
+        .child(label)
+}

@@ -16,9 +16,12 @@ use gpui::{
 mod links;
 mod palette;
 mod panels;
+mod settings_page;
 mod viewer;
 
 pub use palette::OpenPalette;
+pub use settings_page::OpenSettings;
+use settings_page::{SettingsTab, StorageUsage};
 use links::{PreviewRow, preview_card, rich_text};
 use palette::Palette;
 
@@ -27,6 +30,7 @@ use viewer::Viewer;
 
 use crate::data::{self, Chat, Delivery, ME, Media, MediaKind, Message, Quote, Store};
 use crate::icons::{Icon, icon};
+use crate::tooltip::{tip, tip_detail, tip_key};
 use crate::video::VideoPlayer;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
@@ -102,6 +106,16 @@ pub struct Wpui {
     /// The message whose reaction picker is open (shared with row rendering).
     reaction_picker: Rc<RefCell<Option<Picker>>>,
     sidebar_mode: SidebarMode,
+    settings: crate::settings::Settings,
+    settings_open: bool,
+    /// The name on the Settings page is being edited.
+    editing_name: bool,
+    settings_tab: SettingsTab,
+    settings_focus: FocusHandle,
+    /// Name field on the Settings page.
+    name_input: Entity<TextInput>,
+    storage: Option<StorageUsage>,
+    _appearance: Subscription,
     /// Last unread count shown on the Dock icon.
     badge: usize,
     _activation: Subscription,
@@ -148,8 +162,16 @@ impl Wpui {
         let palette_input = cx.new(|cx| TextInput::new("Search chats, people and messages", cx));
         let group_name = cx.new(|cx| TextInput::new("Group name", cx));
         let edit_input = cx.new(|cx| TextInput::new("", cx));
+        let name_input = cx.new(|cx| TextInput::new("Your name", cx));
+        // "System" theme follows macOS light/dark.
+        let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
 
         let subscriptions = vec![
+            cx.subscribe_in(&name_input, window, |this, _, event, window, cx| match event {
+                InputEvent::Submit => this.save_name(window, cx),
+                InputEvent::Escape => this.cancel_name(window, cx),
+                _ => {}
+            }),
             cx.subscribe_in(&palette_input, window, |this, _, event, window, cx| match event {
                 InputEvent::Changed => this.refresh_palette(cx),
                 InputEvent::Up => this.move_palette(-1, cx),
@@ -266,6 +288,14 @@ impl Wpui {
             composer_emoji_closed: None,
             sidebar_mode: SidebarMode::Chats,
             badge: usize::MAX,
+            settings: crate::settings::Settings::load(),
+            settings_open: false,
+            editing_name: false,
+            settings_tab: SettingsTab::Account,
+            settings_focus: cx.focus_handle(),
+            name_input,
+            storage: None,
+            _appearance: appearance,
             _activation: activation,
             palette: None,
             palette_input,
@@ -301,6 +331,7 @@ impl Wpui {
                 (false, false)
             }
             WaEvent::Me(_) => (true, true),
+            WaEvent::Profile { .. } => (false, false),
             WaEvent::GroupCreated { .. } | WaEvent::GroupLeft { .. } | WaEvent::GroupInfo(_) => (true, true),
             WaEvent::NumberChecked { .. } | WaEvent::Notice(_) | WaEvent::InviteLink { .. } => (false, false),
             WaEvent::Reaction { chat, .. } => (false, Some(chat.as_str()) == selected),
@@ -409,6 +440,10 @@ impl Wpui {
                 self.schedule_save(cx);
             }
             WaEvent::Me(jids) => self.store.set_me(jids),
+            WaEvent::Profile { name, avatar } => {
+                self.store.set_profile(name, avatar);
+                self.schedule_save(cx);
+            }
             WaEvent::NumberChecked { number, jid } => {
                 if self.pending_number.as_deref() == Some(number.as_str()) {
                     self.pending_number = None;
@@ -523,8 +558,11 @@ impl Wpui {
 
     /// Posts a notification for a new incoming message.
     fn notify_message(&self, chat: &str, sender_jid: Option<&str>, sender_name: Option<&str>, text: &str) {
+        if !self.settings.notifications {
+            return;
+        }
         let Some(c) = self.store.get(chat) else { return };
-        let body = first_line(text);
+        let body = if self.settings.notification_preview { first_line(text) } else { "New message".to_string() };
         let (title, body) = match sender_jid.filter(|_| c.is_group()) {
             Some(jid) => {
                 let who = self.store.sender_name(jid, sender_name).name;
@@ -532,7 +570,7 @@ impl Wpui {
             }
             None => (c.display_name(), body),
         };
-        notify::show(chat, &title, &body);
+        notify::show(chat, &title, &body, self.settings.notification_sound);
     }
 
     /// Keeps the Dock badge in step with the unread total.
@@ -675,7 +713,7 @@ impl Wpui {
             .take(60)
             .filter_map(|m| {
                 let media = m.media.as_ref()?;
-                let fetch = media.kind.auto_download()
+                let fetch = self.settings.auto_download(media.kind)
                     && !media.unavailable
                     && media.file.as_ref().is_none_or(|f| !f.exists());
                 fetch.then(|| (m.id.clone(), media.clone()))
@@ -1087,7 +1125,7 @@ impl Wpui {
                     .items_center()
                     .p(px(48.))
                     .rounded_xl()
-                    .bg(rgb(0xffffff))
+                    .bg(theme::surface())
                     .shadow_md()
                     .child(body),
             )
@@ -1115,7 +1153,7 @@ impl Wpui {
                     .rounded_lg()
                     .border_1()
                     .border_color(theme::divider())
-                    .bg(rgb(0xffffff))
+                    .bg(theme::surface())
                     .children(modules.chunks(*width).map(|row| {
                         div().flex().children(row.iter().map(|dark| {
                             div().size(cell).when(*dark, |el| el.bg(theme::text_primary()))
@@ -1319,6 +1357,7 @@ impl Wpui {
                             .child(
                                 div()
                                     .id("new-chat")
+                                    .tooltip(tip("New chat or group"))
                                     .p_1()
                                     .rounded_md()
                                     .cursor_pointer()
@@ -1328,36 +1367,7 @@ impl Wpui {
                                         this.set_sidebar(SidebarMode::NewChat, window, cx)
                                     })),
                             )
-                            .child(
-                                div()
-                                    .id("logout")
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded_md()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .when(self.confirm_logout, |el| {
-                                        el.bg(rgb(0xfee2e2)).text_color(rgb(0xb91c1c))
-                                    })
-                                    .when(!self.confirm_logout, |el| {
-                                        el.text_color(theme::text_secondary())
-                                            .hover(|s| s.bg(theme::search_bg()))
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(icon(Icon::LogOut, px(13.)).text_color(if self.confirm_logout {
-                                        rgb(0xb91c1c)
-                                    } else {
-                                        theme::text_secondary()
-                                    }))
-                                    .child(if self.confirm_logout {
-                                        "Click again to log out"
-                                    } else {
-                                        "Log out"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
-                            ),
+
                     ),
             )
             .when_some(status, |el, (text, color)| {
@@ -1428,6 +1438,93 @@ impl Wpui {
                 .track_scroll(self.chat_list_scroll.clone())
                 .into_any_element()
             })
+            .child(self.render_account_footer(cx))
+    }
+
+    /// Bottom of the sidebar: who's signed in, and log out.
+    fn render_account_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Just "You": the number and full name stay off screen.
+        let (name, _phone, picture) = self.store.profile();
+        let initials: String = name
+            .unwrap_or_else(|| "You".into())
+            .split_whitespace()
+            .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        let confirming = self.confirm_logout;
+        let gear = div()
+            .id("open-settings")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(34.))
+            .rounded_full()
+            .cursor_pointer()
+            .when(self.settings_open, |el| el.bg(theme::divider()))
+            .hover(|s| s.bg(theme::divider()))
+            .tooltip(tip_key("Settings", "⌘,"))
+            .child(icon(Icon::Settings, px(18.)).text_color(if self.settings_open {
+                theme::accent_dark()
+            } else {
+                theme::text_secondary()
+            }))
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx)));
+        // A grey card inset from the edges, lifted by a soft upward shadow,
+        // so it reads as its own area rather than one more chat row.
+        let card = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .h(px(60.))
+            .px_3()
+            .rounded_xl()
+            .bg(theme::panel_header_bg())
+            .border_1()
+            .border_color(theme::divider())
+            .child(avatar_from(initials.into(), theme::accent(), picture, 38.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_sm().font_weight(FontWeight::MEDIUM).child("You")),
+            )
+            .child(gear)
+            .child(
+                div()
+                    .id("logout")
+                    .when(confirming, |el| {
+                        el.tooltip(tip_detail("Click again to log out", "WPUI will stop receiving your messages."))
+                    })
+                    .when(!confirming, |el| {
+                        el.tooltip(tip_detail("Log out", "Unlinks WPUI from your WhatsApp. You can link again any time."))
+                    })
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(34.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .when(confirming, |el| el.bg(theme::danger_soft()))
+                    .when(!confirming, |el| el.hover(|s| s.bg(theme::divider())))
+                    .child(icon(Icon::LogOut, px(17.)).text_color(if confirming { theme::danger() } else { theme::text_secondary() }))
+                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
+            );
+        div()
+            .flex_none()
+            .p_2()
+            .bg(theme::sidebar_bg())
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::hsla(0., 0., 0., 0.06),
+                offset: gpui::point(px(0.), px(-4.)),
+                blur_radius: px(12.),
+                spread_radius: px(0.),
+            }])
+            .child(card)
     }
 
     fn filter_chip(&self, label: &'static str, filter: Filter, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1439,7 +1536,7 @@ impl Wpui {
             .rounded_full()
             .text_sm()
             .cursor_pointer()
-            .when(active, |el| el.bg(rgb(0xe7fce3)).text_color(theme::accent_dark()))
+            .when(active, |el| el.bg(theme::accent_soft()).text_color(theme::accent_dark()))
             .when(!active, |el| {
                 el.bg(theme::search_bg())
                     .text_color(theme::text_secondary())
@@ -1505,7 +1602,9 @@ impl Wpui {
                     .border_color(theme::divider())
                     .id("chat-header")
                     .when(chat.is_group(), |el| {
-                        el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.open_group_panel(cx)))
+                        el.cursor_pointer()
+                            .tooltip(tip("Group info"))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_group_panel(cx)))
                     })
                     .child(avatar(chat, 40.))
                     .child(
@@ -1535,6 +1634,7 @@ impl Wpui {
                     .child(
                         div()
                             .id("links-button")
+                            .tooltip(tip("Links shared in this chat"))
                             .p(px(7.))
                             .rounded_full()
                             .cursor_pointer()
@@ -1553,7 +1653,7 @@ impl Wpui {
                     .flex_1()
                     .min_h_0()
                     .bg(theme::wallpaper())
-                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(rgb(0xdcf2e8)))
+                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(theme::accent_soft()))
                     .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                         this.send_files(paths.paths().to_vec(), cx);
                     }))
@@ -1593,7 +1693,7 @@ impl Wpui {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .bg(rgb(0xffffff))
+            .bg(theme::surface())
             .rounded(px(24.))
             .shadow_md()
             .when_some(reply, |el, reply| {
@@ -1614,6 +1714,7 @@ impl Wpui {
                         .child(
                             div()
                                 .id("cancel-reply")
+                                .tooltip(tip_key("Cancel reply", "Esc"))
                                 .p_1()
                                 .rounded_full()
                                 .cursor_pointer()
@@ -1635,14 +1736,17 @@ impl Wpui {
                     .px(px(6.))
                     .child(
                         field_button("composer-emoji", Icon::Smile, self.composer_emoji)
+                            .tooltip(tip("Emoji"))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_composer_emoji(window, cx))),
                     )
                     .child(div().flex().items_center().flex_1().min_w_0().px_1().child(self.composer.clone()))
-                    .child(field_button("attach", Icon::Paperclip, false).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))),
+                    .child(field_button("attach", Icon::Paperclip, false)
+                            .tooltip(tip("Attach photos, videos or files")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))),
             );
 
         let send = div()
             .id("send")
+            .tooltip(tip_key("Send", "⏎"))
             .flex()
             .flex_none()
             .items_center()
@@ -1651,7 +1755,7 @@ impl Wpui {
             .rounded_full()
             .shadow_md()
             .when(can_send, |el| el.bg(theme::accent()).cursor_pointer().hover(|s| s.bg(theme::accent_dark())))
-            .when(!can_send, |el| el.bg(rgb(0xb4c0c6)))
+            .when(!can_send, |el| el.bg(theme::disabled()))
             .child(icon(Icon::Send, px(21.)).text_color(rgb(0xffffff)))
             .on_click(cx.listener(|this, _, _, cx| this.send_message(cx)));
 
@@ -1718,6 +1822,7 @@ impl Wpui {
             .child(
                 div()
                     .id("grid-close")
+                    .tooltip(tip("Close"))
                     .p_1()
                     .rounded_full()
                     .cursor_pointer()
@@ -1744,7 +1849,7 @@ impl Wpui {
                         .cursor_pointer()
                         .text_size(px(20.))
                         .hover(|s| s.bg(theme::search_bg()))
-                        .when(chosen, |el| el.bg(rgb(0xe7fce3)).border_1().border_color(theme::accent()))
+                        .when(chosen, |el| el.bg(theme::accent_soft()).border_1().border_color(theme::accent()))
                         .child(*emoji)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if typing {
@@ -1769,7 +1874,7 @@ impl Wpui {
                 .flex()
                 .flex_col()
                 .rounded_lg()
-                .bg(rgb(0xffffff))
+                .bg(theme::surface())
                 .shadow_lg()
                 .border_1()
                 .border_color(theme::divider())
@@ -1828,6 +1933,16 @@ impl Focusable for Wpui {
 
 impl Render for Wpui {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::settings::ThemeMode;
+        let dark = match self.settings.theme {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => {
+                matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark)
+            }
+        };
+        theme::set(dark, self.settings.accent);
+        window.set_rem_size(px(self.settings.text_size.rem()));
         self.refresh_chat_rows(cx);
         self.refresh_conversation();
 
@@ -1836,6 +1951,7 @@ impl Render for Wpui {
             .size_full()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::open_settings))
             .font_family(".SystemUIFont")
             .text_color(theme::text_primary())
             .bg(theme::sidebar_bg());
@@ -1848,6 +1964,7 @@ impl Render for Wpui {
             Some(chat) => self.render_conversation(chat, cx).into_any_element(),
             None => self.render_empty_state().into_any_element(),
         };
+        let settings = self.settings_open.then(|| self.render_settings(cx));
         let sidebar: AnyElement = if self.sidebar_mode == SidebarMode::Chats {
             self.render_sidebar(cx).into_any_element()
         } else {
@@ -1864,6 +1981,7 @@ impl Render for Wpui {
             .child(main)
             .children(panel)
             .children(viewer)
+            .children(settings)
             .children(self.render_palette(cx))
             .children(self.render_notice())
     }
@@ -1923,7 +2041,7 @@ fn ticks(delivery: Delivery, on_image: bool) -> impl IntoElement {
         Delivery::Sent => (Icon::Check, grey),
         Delivery::Delivered => (Icon::CheckCheck, grey),
         Delivery::Read => (Icon::CheckCheck, theme::tick_read()),
-        Delivery::Failed => (Icon::Alert, rgb(0xdc2626)),
+        Delivery::Failed => (Icon::Alert, theme::danger()),
     };
     let size = if matches!(delivery, Delivery::Pending | Delivery::Failed) { 13. } else { 16. };
     icon(glyph, px(size)).text_color(color)
@@ -2071,6 +2189,8 @@ struct ReactionChip {
     emoji: SharedString,
     count: usize,
     mine: bool,
+    /// Who reacted, for the tooltip.
+    who: Vec<String>,
 }
 
 /// The quoted-message card: coloured bar, author, first line of the text.
@@ -2078,7 +2198,7 @@ fn quote_block(name: SharedString, color: Rgba, text: SharedString, on_accent: b
     let (bg, bar, name_color, text_color) = if on_accent {
         (rgba(0xffffff_26), rgb(0xffffff), rgb(0xffffff), rgba(0xffffff_cc))
     } else {
-        (rgba(0x0000_000d), color, color, theme::text_secondary())
+        (theme::overlay_soft(), color, color, theme::text_secondary())
     };
     div()
         .flex()
@@ -2262,9 +2382,19 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(String, String)>, store: &St
         });
         let mut reactions: Vec<ReactionChip> = Vec::new();
         for r in &m.reactions {
+            let who = if r.sender == ME {
+                "You".to_string()
+            } else if is_group {
+                store.sender_name(&r.sender, None).name
+            } else {
+                chat.display_name()
+            };
             match reactions.iter_mut().find(|c| c.emoji.as_ref() == r.emoji) {
-                Some(chip) => chip.count += 1,
-                None => reactions.push(ReactionChip { emoji: r.emoji.clone().into(), count: 1, mine: false }),
+                Some(chip) => {
+                    chip.count += 1;
+                    chip.who.push(who);
+                }
+                None => reactions.push(ReactionChip { emoji: r.emoji.clone().into(), count: 1, mine: false, who: vec![who] }),
             }
             if r.sender == ME
                 && let Some(chip) = reactions.iter_mut().find(|c| c.emoji.as_ref() == r.emoji)
@@ -2457,7 +2587,7 @@ fn message_row(
                     .p(px(5.))
                     .rounded_full()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0x0000_0012)))
+                    .hover(|s| s.bg(theme::overlay_hover()))
                     .child(icon(glyph, px(16.)).text_color(theme::text_secondary()))
             };
             let toolbar = if let Some(mode) = picker_mode {
@@ -2481,7 +2611,7 @@ fn message_row(
                     .px(px(6.))
                     .py(px(3.))
                     .rounded_full()
-                    .bg(rgb(0xffffff))
+                    .bg(theme::surface())
                     .shadow_md()
                     .when(mode == PickerMode::Quick, |el| el.on_mouse_down_out(close_on_click_out.clone()))
                     .children(quick.iter().map(|emoji| {
@@ -2499,6 +2629,7 @@ fn message_row(
                     .child(
                         div()
                             .id(SharedString::from(format!("more-{id}")))
+                            .tooltip(tip(if mode == PickerMode::Quick { "More emoji" } else { "Fewer emoji" }))
                             .p(px(5.))
                             .rounded_full()
                             .cursor_pointer()
@@ -2517,10 +2648,12 @@ fn message_row(
                     .group_hover(group.clone(), |s| s.opacity(1.))
                     .child(
                         quiet_button("react", Icon::Smile)
+                            .tooltip(tip("React"))
                             .on_click(call(|this, chat, id, window, cx| this.toggle_reaction_picker(chat, id, window, cx))),
                     )
                     .child(
                         quiet_button("reply", Icon::Reply)
+                            .tooltip(tip("Reply"))
                             .on_click(call(|this, chat, id, window, cx| this.start_reply(chat, id, window, cx))),
                     )
                     .child(div().px_1().text_xs().text_color(theme::text_secondary()).child(time.clone()))
@@ -2536,6 +2669,7 @@ fn message_row(
                     .children(reactions.iter().map(|chip| {
                         div()
                             .id(SharedString::from(format!("chip-{id}-{}", chip.emoji)))
+                            .tooltip(tip(chip.who.join(", ")))
                             .flex()
                             .items_center()
                             .gap_1()
@@ -2544,7 +2678,7 @@ fn message_row(
                             .rounded_full()
                             .border_1()
                             .border_color(if chip.mine { theme::accent() } else { theme::divider() })
-                            .bg(if chip.mine { rgb(0xe7fce3) } else { rgb(0xffffff) })
+                            .bg(if chip.mine { theme::accent_soft() } else { theme::surface() })
                             .cursor_pointer()
                             .text_sm()
                             .child(chip.emoji.clone())
@@ -2636,7 +2770,7 @@ fn media_image(m: &MediaRow, id: &str, width: f32, height: f32, rounded: bool) -
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x0000_000d))
+            .bg(theme::overlay_soft())
             .child(icon(placeholder_icon, px(28.)).text_color(theme::text_secondary()))
             .into_any_element()
     };
@@ -2733,7 +2867,7 @@ fn media_card(m: &MediaRow, on_accent: bool) -> impl IntoElement {
     let (card_bg, title_color, detail_color, edge) = if on_accent {
         (rgba(0xffffff_26), rgb(0xffffff), rgba(0xffffff_cc), rgba(0xffffff_66))
     } else {
-        (rgba(0x0000_000a), theme::text_primary(), theme::text_secondary(), theme::divider())
+        (theme::overlay_soft(), theme::text_primary(), theme::text_secondary(), theme::divider())
     };
     let (lead, title, detail): (Icon, SharedString, Option<SharedString>) = match m.kind {
         MediaKind::Voice => (Icon::Mic, "Voice message".into(), m.duration.clone()),

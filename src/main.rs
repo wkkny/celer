@@ -5,7 +5,9 @@ mod emoji;
 mod icons;
 mod notify;
 mod text_input;
+mod settings;
 mod theme;
+mod tooltip;
 mod video;
 
 use gpui::{
@@ -21,6 +23,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-k", app::OpenPalette, None),
+            KeyBinding::new("cmd-,", app::OpenSettings, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
