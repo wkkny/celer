@@ -30,9 +30,10 @@ use viewer::Viewer;
 
 use crate::data::{self, Chat, Delivery, ME, Media, MediaKind, Message, Quote, Store};
 use crate::icons::{Icon, icon};
+use crate::fields::{self, area, line};
 use crate::tooltip::{tip, tip_detail, tip_key};
 use crate::video::VideoPlayer;
-use crate::text_input::{InputEvent, TextInput};
+use gpui_kit::component::input::{Escape, InputEvent as FieldEvent, InputState, TextareaState};
 use crate::theme;
 use crate::notify;
 use crate::wa::{self, QuoteTarget, WaCommand, WaEvent, WaHandle};
@@ -82,8 +83,8 @@ pub struct Wpui {
     connection: Connection,
     selected: Option<String>,
     filter: Filter,
-    search: Entity<TextInput>,
-    composer: Entity<TextInput>,
+    search: Entity<InputState>,
+    composer: Entity<TextareaState>,
     /// Chat list rows, rebuilt only when chats, filter or search change.
     chat_rows: Rc<Vec<ChatRow>>,
     chat_rows_dirty: bool,
@@ -113,7 +114,7 @@ pub struct Wpui {
     settings_tab: SettingsTab,
     settings_focus: FocusHandle,
     /// Name field on the Settings page.
-    name_input: Entity<TextInput>,
+    name_input: Entity<InputState>,
     storage: Option<StorageUsage>,
     _appearance: Subscription,
     /// Last unread count shown on the Dock icon.
@@ -121,7 +122,7 @@ pub struct Wpui {
     _activation: Subscription,
     /// The ⌘K switcher, when open.
     palette: Option<Palette>,
-    palette_input: Entity<TextInput>,
+    palette_input: Entity<InputState>,
     palette_scroll: UniformListScrollHandle,
     /// A message to scroll to once its conversation has been built.
     pending_jump: Option<String>,
@@ -129,10 +130,10 @@ pub struct Wpui {
     viewer: Option<Viewer>,
     viewer_focus: FocusHandle,
     /// Search box of the new-chat / member pickers.
-    picker_search: Entity<TextInput>,
-    group_name: Entity<TextInput>,
+    picker_search: Entity<InputState>,
+    group_name: Entity<InputState>,
     /// Inline editor for a group's name or description.
-    edit_input: Entity<TextInput>,
+    edit_input: Entity<InputState>,
     group_panel: Option<GroupPanel>,
     /// The "Links" panel for the open chat.
     links_panel: bool,
@@ -156,70 +157,71 @@ pub struct Wpui {
 
 impl Wpui {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search chats  (⌘K searches everything)", cx));
-        let composer = cx.new(|cx| TextInput::new("Type a message", cx));
-        let picker_search = cx.new(|cx| TextInput::new("Search contacts", cx));
-        let palette_input = cx.new(|cx| TextInput::new("Search chats, people and messages", cx));
-        let group_name = cx.new(|cx| TextInput::new("Group name", cx));
-        let edit_input = cx.new(|cx| TextInput::new("", cx));
-        let name_input = cx.new(|cx| TextInput::new("Your name", cx));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search chats  (⌘K searches everything)")
+                .clean_on_escape()
+        });
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Type a message")
+                .submit_on_enter(true)
+                .auto_grow(1, 8)
+        });
+        let picker_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search contacts"));
+        let palette_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search chats, people and messages"));
+        let group_name = cx.new(|cx| InputState::new(window, cx).placeholder("Group name"));
+        let edit_input = cx.new(|cx| InputState::new(window, cx));
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Your name"));
         // "System" theme follows macOS light/dark.
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
 
         let subscriptions = vec![
-            cx.subscribe_in(&name_input, window, |this, _, event, window, cx| match event {
-                InputEvent::Submit => this.save_name(window, cx),
-                InputEvent::Escape => this.cancel_name(window, cx),
-                _ => {}
+            cx.subscribe_in(&name_input, window, |this, _, event, window, cx| {
+                if let FieldEvent::PressEnter { secondary: false, shift: false } = event {
+                    this.save_name(window, cx);
+                }
             }),
             cx.subscribe_in(&palette_input, window, |this, _, event, window, cx| match event {
-                InputEvent::Changed => this.refresh_palette(cx),
-                InputEvent::Up => this.move_palette(-1, cx),
-                InputEvent::Down => this.move_palette(1, cx),
-                InputEvent::Submit => this.activate_palette(None, window, cx),
-                InputEvent::Escape => this.close_palette(window, cx),
+                FieldEvent::Change => this.refresh_palette(cx),
+                FieldEvent::PressEnter { secondary: false, .. } => this.activate_palette(None, window, cx),
+                _ => {}
             }),
-            cx.subscribe_in(&picker_search, window, |this, _, event, window, cx| match event {
-                InputEvent::Changed => cx.notify(),
-                InputEvent::Escape => this.set_sidebar(SidebarMode::Chats, window, cx),
-                InputEvent::Submit | InputEvent::Up | InputEvent::Down => {}
+            cx.subscribe_in(&picker_search, window, |_, _, event, _, cx| {
+                if matches!(event, FieldEvent::Change) {
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&group_name, window, |this, _, event, window, cx| {
-                if let InputEvent::Submit = event {
+                if let FieldEvent::PressEnter { secondary: false, shift: false } = event {
                     this.create_group(window, cx);
                 }
             }),
-            cx.subscribe_in(&edit_input, window, |this, _, event, _, cx| match event {
-                InputEvent::Submit => this.commit_edit(cx),
-                InputEvent::Escape => this.cancel_edit(cx),
-                _ => {}
+            cx.subscribe_in(&edit_input, window, |this, _, event, _, cx| {
+                if let FieldEvent::PressEnter { secondary: false, shift: false } = event {
+                    this.commit_edit(cx);
+                }
             }),
             cx.subscribe_in(&search, window, |this, search, event, window, cx| match event {
-                InputEvent::Changed => {
+                FieldEvent::Change => {
                     this.chat_rows_dirty = true;
                     cx.notify();
                 }
-                InputEvent::Submit => {
-                    // Enter in the search box opens the first match.
+                FieldEvent::PressEnter { secondary: false, shift: false } => {
                     this.refresh_chat_rows(cx);
                     if let Some(row) = this.chat_rows.first() {
                         let jid = row.jid.to_string();
-                        search.update(cx, |s, cx| s.clear(cx));
+                        fields::clear(search, window, cx);
                         this.open_chat(jid, window, cx);
                     }
                 }
-                InputEvent::Escape => search.update(cx, |s, cx| s.clear(cx)),
-                InputEvent::Up | InputEvent::Down => {}
+                _ => {}
             }),
-            cx.subscribe_in(&composer, window, |this, _, event, _, cx| match event {
-                InputEvent::Submit => this.send_message(cx),
-                InputEvent::Changed => cx.notify(),
-                InputEvent::Escape => {
-                    this.replying = None;
-                    this.composer_emoji = false;
-                    cx.notify();
-                }
-                InputEvent::Up | InputEvent::Down => {}
+            cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
+                FieldEvent::Change => cx.notify(),
+                FieldEvent::PressEnter { secondary: false, shift: false } => this.send_message(window, cx),
+                _ => {}
             }),
         ];
 
@@ -679,7 +681,7 @@ impl Wpui {
             return;
         }
         self.chat_rows_dirty = false;
-        let query = self.search.read(cx).text().to_lowercase();
+        let query = fields::value(&self.search, cx).to_lowercase();
         let rows = self
             .store
             .sorted()
@@ -861,11 +863,10 @@ impl Wpui {
         self.selected = Some(jid);
         self.chat_rows_dirty = true;
         self.jump_to_latest = true;
-        self.composer.update(cx, |c, cx| {
-            c.clear(cx);
-            c.set_placeholder(format!("Message {name}"), cx);
-        });
-        window.focus(&self.composer.focus_handle(cx), cx);
+        fields::clear_area(&self.composer, window, cx);
+        self.composer
+            .update(cx, |c, cx| c.set_placeholder(format!("Message {name}"), window, cx));
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -897,7 +898,7 @@ impl Wpui {
             }
         };
         self.replying = Some(ReplyDraft { chat: chat.to_string(), target, name: name.into(), color });
-        window.focus(&self.composer.focus_handle(cx), cx);
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -958,7 +959,7 @@ impl Wpui {
         // The mouse-down outside the grid already closed it: that was this click.
         let just_closed = self.composer_emoji_closed.take().is_some_and(|t| t.elapsed() < Duration::from_millis(300));
         self.composer_emoji = !self.composer_emoji && !just_closed;
-        window.focus(&self.composer.focus_handle(cx), cx);
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -982,7 +983,7 @@ impl Wpui {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
-                let _ = this.update(cx, |this, cx| this.send_files(paths, cx));
+                let _ = this.update_in(cx, |this, window, cx| this.send_files(paths, window, cx));
             }
         })
         .detach();
@@ -990,9 +991,9 @@ impl Wpui {
 
     /// Sends files to the open chat. Text in the composer becomes the caption
     /// of the first one.
-    fn send_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+    fn send_files(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone() else { return };
-        let mut caption = Some(self.composer.read(cx).text().trim().to_string()).filter(|c| !c.is_empty());
+        let mut caption = Some(fields::area_value_trimmed(&self.composer, cx)).filter(|c| !c.is_empty());
         let mut quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
         for path in paths.into_iter().filter(|p| p.is_file()) {
             self.next_local_id += 1;
@@ -1054,7 +1055,7 @@ impl Wpui {
                 quote: this_quote,
             });
         }
-        self.composer.update(cx, |c, cx| c.clear(cx));
+        fields::clear_area(&self.composer, window, cx);
         self.chat_rows_dirty = true;
         self.conversation_dirty = true;
         self.jump_to_latest = true;
@@ -1062,9 +1063,9 @@ impl Wpui {
         cx.notify();
     }
 
-    fn send_message(&mut self, cx: &mut Context<Self>) {
+    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone() else { return };
-        let text = self.composer.read(cx).text().trim().to_string();
+        let text = fields::area_value_trimmed(&self.composer, cx);
         if text.is_empty() {
             return;
         }
@@ -1092,7 +1093,7 @@ impl Wpui {
             },
         );
         self.wa.send(WaCommand::Send { chat: jid, local_id, text, quote });
-        self.composer.update(cx, |c, cx| c.clear(cx));
+        fields::clear_area(&self.composer, window, cx);
         self.chat_rows_dirty = true;
         self.conversation_dirty = true;
         self.jump_to_latest = true;
@@ -1396,7 +1397,7 @@ impl Wpui {
                         .bg(theme::search_bg())
                         .text_sm()
                         .child(icon(Icon::Search, px(16.)).text_color(theme::text_secondary()))
-                        .child(self.search.clone()),
+                        .child(line(&self.search)),
                 ),
             )
             .child(
@@ -1564,7 +1565,7 @@ impl Wpui {
         } else {
             SharedString::default()
         };
-        let can_send = !self.composer.read(cx).text().trim().is_empty();
+        let can_send = !fields::area_value_trimmed(&self.composer, cx).is_empty();
         let messages: AnyElement = match &self.conversation {
             Some(conversation) => {
                 let rows = conversation.rows.clone();
@@ -1655,8 +1656,8 @@ impl Wpui {
                     .min_h_0()
                     .bg(theme::wallpaper())
                     .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(theme::accent_soft()))
-                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
-                        this.send_files(paths.paths().to_vec(), cx);
+                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                        this.send_files(paths.paths().to_vec(), window, cx);
                     }))
                     .relative()
                     .child(messages)
@@ -1740,7 +1741,7 @@ impl Wpui {
                             .tooltip(tip("Emoji"))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_composer_emoji(window, cx))),
                     )
-                    .child(div().flex().items_center().flex_1().min_w_0().px_1().child(self.composer.clone()))
+                    .child(div().flex().items_center().flex_1().min_w_0().px_1().child(area(&self.composer)))
                     .child(field_button("attach", Icon::Paperclip, false)
                             .tooltip(tip("Attach photos, videos or files")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))),
             );
@@ -1758,7 +1759,7 @@ impl Wpui {
             .when(can_send, |el| el.bg(theme::accent()).cursor_pointer().hover(|s| s.bg(theme::accent_dark())))
             .when(!can_send, |el| el.bg(theme::disabled()))
             .child(icon(Icon::Send, px(21.)).text_color(rgb(0xffffff)))
-            .on_click(cx.listener(|this, _, _, cx| this.send_message(cx)));
+            .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx)));
 
         // Sits on the chat wallpaper so the card reads as floating over it.
         div()
@@ -1855,8 +1856,8 @@ impl Wpui {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if typing {
                                 // Stays open so several can be added.
-                                this.composer.update(cx, |c, cx| c.insert(&e, cx));
-                                window.focus(&this.composer.focus_handle(cx), cx);
+                                fields::insert_area(&this.composer, &e, window, cx);
+                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
                             } else if customizing {
                                 this.toggle_quick_reaction(&e, cx);
                             } else {
@@ -1953,6 +1954,13 @@ impl Render for Wpui {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.replying.is_some() || this.composer_emoji {
+                    this.replying = None;
+                    this.composer_emoji = false;
+                    cx.notify();
+                }
+            }))
             .font_family(".SystemUIFont")
             .text_color(theme::text_primary())
             .bg(theme::sidebar_bg());

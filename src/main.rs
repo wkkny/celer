@@ -6,7 +6,7 @@ mod data;
 mod emoji;
 mod icons;
 mod notify;
-mod text_input;
+mod fields;
 mod settings;
 mod theme;
 mod tooltip;
@@ -21,7 +21,6 @@ fn main() {
         .with_assets(icons::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
-            text_input::bind_keys(cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-k", app::OpenPalette, None),

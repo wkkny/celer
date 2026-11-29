@@ -17,19 +17,18 @@ Prototype-only crate: [`gpui_proto/`](gpui_proto/) — Input, Textarea, Switch, 
 - `uniform_list::…::track_scroll(handle)` → `track_scroll(&handle)`
 - `BoxShadow` gained required `inset: bool`
 - `ShapedLine::paint` needs `TextAlign` + `align_width`
-- Custom text field element renamed `TextInputElement`; drop manual `IntoElement` (blanket impl on `Element`)
 - Video: `core-video::CVPixelBuffer` → `objc2_core_video::CVPixelBuffer` + `SurfaceSource::Surface(buf.into())` for `surface()`
-- `text_input::bind_keys` still registered (hand-rolled input context `"TextInput"`)
+- Component inputs use `InputEvent as FieldEvent` subscriptions and `Input` / `Textarea` elements (see [`src/fields.rs`](src/fields.rs))
 
 ## Widget mapping (target vs current)
 
 | WPUI (0.2.2) | gpui-component replacement | Status |
 |--------------|----------------------------|--------|
-| [`src/text_input.rs`](src/text_input.rs) `TextInput` | `InputState` + `Input`, `TextareaState` + `Textarea` | **Not swapped** — same hand-rolled widget, compiles on gpui-pre |
-| Message composer (`Entity<TextInput>`) | `Textarea` (multi-line, Shift+Enter) | **Not swapped** — priority follow-up |
-| Search / palette / group name fields | `Input` | **Not swapped** |
-| [`src/tooltip.rs`](src/tooltip.rs) `tip` / `tip_key` | `Tooltip::new` or `.tooltip("…")` on components | **Not swapped** |
-| Settings `toggle()` divs in [`settings_page.rs`](src/app/settings_page.rs) | `Switch::new` | **Not swapped** |
+| `src/text_input.rs` `TextInput` | `InputState` + `Input`, `TextareaState` + `Textarea` | **Done** — module removed |
+| Message composer (`Entity<TextInput>`) | `Textarea` (multi-line, Shift+Enter) | **Done** |
+| Search / palette / group name fields | `Input` | **Done** |
+| [`src/tooltip.rs`](src/tooltip.rs) `tip` / `tip_key` | `Tooltip::new` / `Tooltip::element` (GPUI `.tooltip()` builder) | **Done** |
+| Settings `toggle()` divs in [`settings_page.rs`](src/app/settings_page.rs) | `Switch::new` | **Done** |
 | Lucide SVGs via [`src/icons.rs`](src/icons.rs) | `gpui-kit-assets` / `Icon` from component (optional) | **Keep custom assets** for now |
 | [`src/theme.rs`](src/theme.rs) WhatsApp colors | `Theme` + `ActiveTheme` or custom tokens on top of Kit theme | **Keep custom theme** |
 | Lists / `uniform_list` | Still gpui-pre APIs | **Working** |
@@ -46,15 +45,7 @@ cx.subscribe_in(&line, window, |this, _, event, window, cx| {
 });
 ```
 
-Avoid `use gpui_kit::*` alongside `FieldEvent` — GPUI’s window `InputEvent` trait shadows the field enum unless aliased.
-
-## Composer migration sketch
-
-1. `composer: Entity<TextareaState>` created with `TextareaState::new(window, cx).placeholder("…")` in `Wpui::new`.
-2. Render with `Textarea::new(&self.composer).appearance(false)` styled like current bar (see [`render_composer`](src/app.rs)).
-3. Map `PressEnter` without `shift` → send; with `shift` → newline (Textarea default).
-4. Replace `text()`, `clear`, `insert` with `TextareaState::text()` (`Rope`), `set_value`, etc.
-5. Remove duplicate `text_input::bind_keys` for composer focus context or narrow contexts.
+Avoid `use gpui_kit::*` alongside `FieldEvent` — GPUI's window `InputEvent` trait shadows the field enum unless aliased.
 
 ## Build & run
 
@@ -70,9 +61,6 @@ cargo build --release && open target/release/bundle/WPUI.app
 
 ## Remaining work (ordered)
 
-1. Multi-line composer → `Textarea` + event wiring
-2. Single-line fields → `Input`
-3. Tooltips → component `.tooltip()` / `Tooltip::new`
-4. Settings toggles → `Switch`
-5. Optional: Kit Lucide icons for new UI; dialogs for confirm flows
-6. Drop [`src/text_input.rs`](src/text_input.rs) once unused
+1. Optional: Kit Lucide icons for new UI; dialogs for confirm flows
+2. Optional: `managed_tooltip` on divs instead of GPUI `.tooltip()` plumbing
+3. Dialogs / `Sheet` for modal flows currently built as custom overlays

@@ -1,6 +1,7 @@
 //! ⌘K quick switcher: one search over chats, groups, contacts and message text.
 
 use super::*;
+use gpui_kit::component::input::{Escape, MoveDown, MoveUp};
 
 gpui::actions!(wpui, [OpenPalette]);
 
@@ -51,22 +52,22 @@ impl Wpui {
             self.close_palette(window, cx);
             return;
         }
-        self.palette_input.update(cx, |p, cx| p.clear(cx));
+        crate::fields::clear(&self.palette_input, window, cx);
         self.palette = Some(Palette { results: Vec::new(), selected: 0 });
         self.refresh_palette(cx);
-        window.focus(&self.palette_input.focus_handle(cx), cx);
+        window.focus(&self.palette_input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
-        window.focus(&self.composer.focus_handle(cx), cx);
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
     /// Recomputes results for the current query.
     pub(super) fn refresh_palette(&mut self, cx: &mut Context<Self>) {
-        let query = self.palette_input.read(cx).text().trim().to_lowercase();
+        let query = crate::fields::value_trimmed(&self.palette_input, cx).to_lowercase();
         let digits: String = query.chars().filter(|c| c.is_ascii_digit()).collect();
         let mut results = Vec::new();
 
@@ -159,7 +160,7 @@ impl Wpui {
 
     pub(super) fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
-        let query = self.palette_input.read(cx).text().to_string();
+        let query = crate::fields::value(&self.palette_input, cx);
         let view = cx.entity().downgrade();
 
         // Section headings go where the kind of result changes.
@@ -265,6 +266,9 @@ impl Wpui {
                 .pt(px(90.))
                 .bg(rgba(0x0b141a_40))
                 .occlude()
+                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_palette(-1, cx)))
+                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_palette(1, cx)))
+                .capture_action(cx.listener(|this, _: &Escape, window, cx| this.close_palette(window, cx)))
                 .child(
                     div()
                         .flex()
@@ -286,7 +290,7 @@ impl Wpui {
                                 .border_b_1()
                                 .border_color(theme::divider())
                                 .child(icon(Icon::Search, px(18.)).text_color(theme::text_secondary()))
-                                .child(div().flex_1().text_base().child(self.palette_input.clone()))
+                                .child(div().flex_1().text_base().child(crate::fields::line(&self.palette_input)))
                                 .child(div().text_xs().px_2().rounded_md().bg(theme::search_bg()).text_color(theme::text_secondary()).child("esc")),
                         )
                         .child(div().py_1().child(list_el))

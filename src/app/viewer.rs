@@ -49,7 +49,7 @@ impl Wpui {
     pub(super) fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.viewer = None;
         self.playing.borrow_mut().take();
-        window.focus(&self.composer.focus_handle(cx), cx);
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 

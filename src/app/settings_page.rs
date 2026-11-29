@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::settings::{Settings, TextSize, ThemeMode};
+use gpui_kit::component::input::Escape;
+use gpui_kit::component::switch::Switch;
 
 gpui::actions!(wpui, [OpenSettings]);
 
@@ -59,7 +61,7 @@ impl Wpui {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
-        window.focus(&self.composer.focus_handle(cx), cx);
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -89,9 +91,9 @@ impl Wpui {
 
     fn edit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.store.profile().0.unwrap_or_default();
-        self.name_input.update(cx, |n, cx| n.set_text(name, cx));
+        crate::fields::set_value(&self.name_input, name, window, cx);
         self.editing_name = true;
-        window.focus(&self.name_input.focus_handle(cx), cx);
+        window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -102,7 +104,7 @@ impl Wpui {
     }
 
     pub(super) fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.name_input.read(cx).text().trim().to_string();
+        let name = crate::fields::value_trimmed(&self.name_input, cx);
         if name.is_empty() {
             self.show_notice("Your name can't be empty", cx);
             return;
@@ -166,6 +168,9 @@ impl Wpui {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                        this.cancel_name(window, cx);
+                                    }))
                                     .child(
                                         div()
                                             .flex()
@@ -177,7 +182,7 @@ impl Wpui {
                                             .bg(theme::page_bg())
                                             .border_1()
                                             .border_color(theme::accent())
-                                            .child(self.name_input.clone()),
+                                            .child(crate::fields::line(&self.name_input)),
                                     )
                                     .child(
                                         icon_button("save-name", Icon::Check, theme::accent_dark())
@@ -240,23 +245,29 @@ impl Wpui {
             .child(row(
                 "Message notifications",
                 Some("When WPUI is in the background or the chat isn't open."),
-                toggle("set-notify", s.notifications).on_click(cx.listener(|this, _, _, cx| {
-                    this.change_settings(cx, |s| s.notifications = !s.notifications)
-                })),
+                Switch::new("set-notify")
+                    .checked(s.notifications)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.change_settings(cx, |s| s.notifications = *checked)
+                    })),
             ))
             .child(row(
                 "Sound",
                 None,
-                toggle("set-sound", s.notification_sound).on_click(cx.listener(|this, _, _, cx| {
-                    this.change_settings(cx, |s| s.notification_sound = !s.notification_sound)
-                })),
+                Switch::new("set-sound")
+                    .checked(s.notification_sound)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.change_settings(cx, |s| s.notification_sound = *checked)
+                    })),
             ))
             .child(row(
                 "Show message text",
                 Some("Off shows \"New message\" instead, for privacy."),
-                toggle("set-preview", s.notification_preview).on_click(cx.listener(|this, _, _, cx| {
-                    this.change_settings(cx, |s| s.notification_preview = !s.notification_preview)
-                })),
+                Switch::new("set-preview")
+                    .checked(s.notification_preview)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.change_settings(cx, |s| s.notification_preview = *checked)
+                    })),
             ));
 
         let usage = self.storage.clone();
@@ -299,20 +310,29 @@ impl Wpui {
             .child(row(
                 "Photos",
                 None,
-                toggle("auto-photos", s.auto_photos)
-                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.auto_photos = !s.auto_photos))),
+                Switch::new("auto-photos")
+                    .checked(s.auto_photos)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.change_settings(cx, |s| s.auto_photos = *checked)
+                    })),
             ))
             .child(row(
                 "Stickers",
                 None,
-                toggle("auto-stickers", s.auto_stickers)
-                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.auto_stickers = !s.auto_stickers))),
+                Switch::new("auto-stickers")
+                    .checked(s.auto_stickers)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.change_settings(cx, |s| s.auto_stickers = *checked)
+                    })),
             ))
             .child(row(
                 "GIFs",
                 Some("Videos and documents always wait for a click."),
-                toggle("auto-gifs", s.auto_gifs)
-                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.auto_gifs = !s.auto_gifs))),
+                Switch::new("auto-gifs")
+                    .checked(s.auto_gifs)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.change_settings(cx, |s| s.auto_gifs = *checked)
+                    })),
             ));
 
         let theme_choice = |mode: ThemeMode, label: &'static str| {
@@ -520,22 +540,6 @@ fn row(label: &'static str, detail: Option<&'static str>, control: impl IntoElem
                 .when_some(detail, |el, d| el.child(div().text_xs().text_color(theme::text_secondary()).child(d))),
         )
         .child(control)
-}
-
-fn toggle(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(px(40.))
-        .h(px(24.))
-        .p(px(2.))
-        .rounded_full()
-        .cursor_pointer()
-        .bg(if on { theme::accent() } else { theme::disabled() })
-        .when(on, |el| el.justify_end())
-        .child(div().size(px(20.)).rounded_full().bg(rgb(0xffffff)).shadow_sm())
 }
 
 fn segmented() -> gpui::Div {

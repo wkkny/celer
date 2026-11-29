@@ -1,70 +1,21 @@
-//! Hover tooltips for icon-only buttons.
-//!
-//! `.tooltip(tip("New chat"))` on any element with an id; `tip_key` adds a
-//! keyboard shortcut chip and `tip_detail` a second, explanatory line. GPUI
-//! shows the tooltip after a short hover delay, near the pointer.
+//! Hover tooltips via gpui-component [`Tooltip`].
 
-use gpui::{
-    AnyView, App, AppContext, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Window,
-    div, prelude::FluentBuilder, px, rgb, rgba,
-};
+use gpui::{AnyView, App, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, px, rgb, rgba};
+use gpui_kit::component::tooltip::Tooltip;
 
-struct Tooltip {
-    label: SharedString,
-    shortcut: Option<SharedString>,
-    detail: Option<SharedString>,
-}
-
-impl Render for Tooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .max_w(px(260.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded_lg()
-            .bg(rgb(0x1f2326))
-            .border_1()
-            .border_color(rgba(0xffffff_14))
-            .shadow_lg()
-            .text_xs()
-            .text_color(rgb(0xffffff))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(self.label.clone()))
-                    .when_some(self.shortcut.clone(), |el, key| {
-                        el.child(
-                            div()
-                                .px(px(5.))
-                                .rounded(px(4.))
-                                .bg(rgba(0xffffff_1f))
-                                .text_color(rgba(0xffffff_cc))
-                                .child(key),
-                        )
-                    }),
-            )
-            .when_some(self.detail.clone(), |el, detail| el.child(div().text_color(rgba(0xffffff_a6)).child(detail)))
-    }
-}
-
-fn build(
-    label: SharedString,
-    shortcut: Option<SharedString>,
-    detail: Option<SharedString>,
-) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |_, cx| {
-        cx.new(|_| Tooltip { label: label.clone(), shortcut: shortcut.clone(), detail: detail.clone() }).into()
-    }
+fn shortcut_chip(key: SharedString) -> impl IntoElement {
+    div()
+        .px(px(5.))
+        .rounded(px(4.))
+        .bg(rgba(0xffffff_1f))
+        .text_color(rgba(0xffffff_cc))
+        .child(key)
 }
 
 /// A tooltip with just a label.
 pub fn tip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    build(label.into(), None, None)
+    let label = label.into();
+    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
 }
 
 /// A tooltip with a label and a keyboard shortcut chip.
@@ -72,7 +23,23 @@ pub fn tip_key(
     label: impl Into<SharedString>,
     shortcut: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    build(label.into(), Some(shortcut.into()), None)
+    let label = label.into();
+    let shortcut = shortcut.into();
+    move |window, cx| {
+        Tooltip::element({
+            let label = label.clone();
+            let shortcut = shortcut.clone();
+            move |_, _| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label.clone()))
+                    .child(shortcut_chip(shortcut.clone()))
+            }
+        })
+        .build(window, cx)
+    }
 }
 
 /// A tooltip with a label and a line explaining what will happen.
@@ -80,5 +47,22 @@ pub fn tip_detail(
     label: impl Into<SharedString>,
     detail: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    build(label.into(), None, Some(detail.into()))
+    let label = label.into();
+    let detail = detail.into();
+    move |window, cx| {
+        Tooltip::element({
+            let label = label.clone();
+            let detail = detail.clone();
+            move |_, _| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .max_w(px(260.))
+                    .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(0xffffff)).child(label.clone()))
+                    .child(div().text_color(rgba(0xffffff_a6)).child(detail.clone()))
+            }
+        })
+        .build(window, cx)
+    }
 }

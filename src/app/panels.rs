@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::wa::{GroupAction, GroupInfo};
+use gpui_kit::component::input::Escape;
 
 /// What the left sidebar is showing.
 #[derive(Clone, PartialEq)]
@@ -38,16 +39,15 @@ impl Wpui {
             SidebarMode::NewGroup { naming: true, .. } => "",
             _ => "Search contacts",
         };
-        self.picker_search.update(cx, |s, cx| {
-            s.clear(cx);
-            s.set_placeholder(placeholder, cx);
-        });
+        crate::fields::clear(&self.picker_search, window, cx);
+        self.picker_search
+            .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
         let naming = matches!(mode, SidebarMode::NewGroup { naming: true, .. });
         self.sidebar_mode = mode;
         if naming {
-            window.focus(&self.group_name.focus_handle(cx), cx);
+            window.focus(&self.group_name.read(cx).focus_handle(cx), cx);
         } else if self.sidebar_mode != SidebarMode::Chats {
-            window.focus(&self.picker_search.focus_handle(cx), cx);
+            window.focus(&self.picker_search.read(cx).focus_handle(cx), cx);
         }
         cx.notify();
     }
@@ -80,13 +80,13 @@ impl Wpui {
 
     pub(super) fn create_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let SidebarMode::NewGroup { members, .. } = &self.sidebar_mode else { return };
-        let subject = self.group_name.read(cx).text().trim().to_string();
+        let subject = crate::fields::value_trimmed(&self.group_name, cx);
         if subject.is_empty() {
             self.show_notice("Give the group a name", cx);
             return;
         }
         self.wa.send(WaCommand::CreateGroup { subject, members: members.clone() });
-        self.group_name.update(cx, |g, cx| g.clear(cx));
+        crate::fields::clear(&self.group_name, window, cx);
         self.show_notice("Creating group…", cx);
         self.set_sidebar(SidebarMode::Chats, window, cx);
     }
@@ -125,14 +125,14 @@ impl Wpui {
             EditField::Description => i.description.clone().unwrap_or_default(),
         });
         panel.editing = Some(field);
-        self.edit_input.update(cx, |e, cx| e.set_text(current.unwrap_or_default(), cx));
-        window.focus(&self.edit_input.focus_handle(cx), cx);
+        crate::fields::set_value(&self.edit_input, current.unwrap_or_default(), window, cx);
+        window.focus(&self.edit_input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
     pub(super) fn commit_edit(&mut self, cx: &mut Context<Self>) {
         let Some(field) = self.group_panel.as_mut().and_then(|p| p.editing.take()) else { return };
-        let text = self.edit_input.read(cx).text().trim().to_string();
+        let text = crate::fields::value_trimmed(&self.edit_input, cx);
         let action = match field {
             EditField::Subject if !text.is_empty() => GroupAction::Rename(text),
             EditField::Description => GroupAction::Describe(text),
@@ -177,7 +177,7 @@ impl Wpui {
             SidebarMode::AddMembers { members, .. } => ("Add members", members.clone(), Some("Add")),
             SidebarMode::Chats => ("", Vec::new(), None),
         };
-        let query = self.picker_search.read(cx).text().to_string();
+        let query = crate::fields::value(&self.picker_search, cx);
         let digits: String = query.chars().filter(|c| c.is_ascii_digit()).collect();
         let view = cx.entity().downgrade();
 
@@ -265,7 +265,7 @@ impl Wpui {
                                     .child(icon(Icon::Users, px(40.)).text_color(theme::text_secondary())),
                             ),
                         )
-                        .child(field_box(self.group_name.clone()))
+                        .child(field_box(&self.group_name))
                         .child(
                             div()
                                 .text_sm()
@@ -313,6 +313,11 @@ impl Wpui {
             .bg(theme::sidebar_bg())
             .border_r_1()
             .border_color(theme::divider())
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.sidebar_mode != SidebarMode::Chats {
+                    this.set_sidebar(SidebarMode::Chats, window, cx);
+                }
+            }))
             .child(header)
             .child(
                 div().px_3().pb_2().child(
@@ -326,7 +331,7 @@ impl Wpui {
                         .bg(theme::search_bg())
                         .text_sm()
                         .child(icon(Icon::Search, px(16.)).text_color(theme::text_secondary()))
-                        .child(self.picker_search.clone()),
+                        .child(crate::fields::line(&self.picker_search)),
                 ),
             )
             .when(picking && !selected.is_empty(), |el| {
@@ -457,7 +462,7 @@ impl Wpui {
         let subject = section()
             .items_center()
             .child(if editing == Some(EditField::Subject) {
-                edit_row(self.edit_input.clone(), cx).into_any_element()
+                edit_row(&self.edit_input, cx).into_any_element()
             } else {
                 div()
                     .flex()
@@ -509,7 +514,7 @@ impl Wpui {
                     }),
             )
             .child(if editing == Some(EditField::Description) {
-                edit_row(self.edit_input.clone(), cx).into_any_element()
+                edit_row(&self.edit_input, cx).into_any_element()
             } else {
                 div()
                     .text_sm()
@@ -753,7 +758,7 @@ fn checkbox(checked: bool) -> impl IntoElement {
         .when(checked, |el| el.child(icon(Icon::Check, px(14.)).text_color(rgb(0xffffff))))
 }
 
-fn field_box(input: Entity<TextInput>) -> impl IntoElement {
+fn field_box(input: &Entity<gpui_kit::component::input::InputState>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -761,15 +766,16 @@ fn field_box(input: Entity<TextInput>) -> impl IntoElement {
         .px_3()
         .border_b_2()
         .border_color(theme::accent())
-        .child(input)
+        .child(crate::fields::line(input))
 }
 
-fn edit_row(input: Entity<TextInput>, cx: &mut Context<Wpui>) -> impl IntoElement {
+fn edit_row(input: &Entity<gpui_kit::component::input::InputState>, cx: &mut Context<Wpui>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
         .gap_2()
         .w_full()
+        .capture_action(cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)))
         .child(div().flex_1().child(field_box(input)))
         .child(
             small_icon_button("commit-edit", Icon::Check)
