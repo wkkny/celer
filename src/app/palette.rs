@@ -54,13 +54,13 @@ impl Wpui {
         self.palette_input.update(cx, |p, cx| p.clear(cx));
         self.palette = Some(Palette { results: Vec::new(), selected: 0 });
         self.refresh_palette(cx);
-        window.focus(&self.palette_input.focus_handle(cx));
+        window.focus(&self.palette_input.focus_handle(cx), cx);
         cx.notify();
     }
 
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
-        window.focus(&self.composer.focus_handle(cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -242,7 +242,7 @@ impl Wpui {
                     })
                     .collect()
             })
-            .track_scroll(self.palette_scroll.clone())
+            .track_scroll(&self.palette_scroll)
             .h(px((count.min(8) as f32) * 58. + 8.))
             .into_any_element()
         };

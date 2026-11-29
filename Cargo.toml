@@ -10,8 +10,7 @@ anyhow = "1.0.105"
 block2 = "0.6"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 core-foundation = "0.10"
-core-video = "0.4.3"
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+gpui-kit = { version = "0.11.0", features = ["assets"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 objc2 = "0.6"
 objc2-app-kit = "0.3"

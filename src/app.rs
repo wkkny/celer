@@ -865,7 +865,7 @@ impl Wpui {
             c.clear(cx);
             c.set_placeholder(format!("Message {name}"), cx);
         });
-        window.focus(&self.composer.focus_handle(cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -897,7 +897,7 @@ impl Wpui {
             }
         };
         self.replying = Some(ReplyDraft { chat: chat.to_string(), target, name: name.into(), color });
-        window.focus(&self.composer.focus_handle(cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -958,7 +958,7 @@ impl Wpui {
         // The mouse-down outside the grid already closed it: that was this click.
         let just_closed = self.composer_emoji_closed.take().is_some_and(|t| t.elapsed() < Duration::from_millis(300));
         self.composer_emoji = !self.composer_emoji && !just_closed;
-        window.focus(&self.composer.focus_handle(cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -1435,7 +1435,7 @@ impl Wpui {
                         .collect()
                 })
                 .flex_1()
-                .track_scroll(self.chat_list_scroll.clone())
+                .track_scroll(&self.chat_list_scroll)
                 .into_any_element()
             })
             .child(self.render_account_footer(cx))
@@ -1523,6 +1523,7 @@ impl Wpui {
                 offset: gpui::point(px(0.), px(-4.)),
                 blur_radius: px(12.),
                 spread_radius: px(0.),
+                inset: false,
             }])
             .child(card)
     }
@@ -1855,7 +1856,7 @@ impl Wpui {
                             if typing {
                                 // Stays open so several can be added.
                                 this.composer.update(cx, |c, cx| c.insert(&e, cx));
-                                window.focus(&this.composer.focus_handle(cx));
+                                window.focus(&this.composer.focus_handle(cx), cx);
                             } else if customizing {
                                 this.toggle_quick_reaction(&e, cx);
                             } else {

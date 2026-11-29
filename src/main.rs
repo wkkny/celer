@@ -1,3 +1,5 @@
+extern crate gpui_kit as gpui;
+
 mod app;
 mod wa;
 mod data;
@@ -10,38 +12,39 @@ mod theme;
 mod tooltip;
 mod video;
 
-use gpui::{
-    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions,
-    point, prelude::*, px, size,
-};
+use gpui::{App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
 
 actions!(wpui, [Quit]);
 
 fn main() {
-    Application::new().with_assets(icons::Assets).run(|cx: &mut App| {
-        text_input::bind_keys(cx);
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-k", app::OpenPalette, None),
-            KeyBinding::new("cmd-,", app::OpenSettings, None),
-        ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+    gpui_kit::application()
+        .with_assets(icons::Assets)
+        .run(|cx: &mut App| {
+            gpui_kit::init(cx);
+            text_input::bind_keys(cx);
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-k", app::OpenPalette, None),
+                KeyBinding::new("cmd-,", app::OpenSettings, None),
+            ]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(820.), px(520.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("WPUI".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(18.), px(24.))),
-                }),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| app::Wpui::new(window, cx)),
-        )
-        .unwrap();
-        cx.activate(true);
-    });
+            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(820.), px(520.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("WPUI".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(18.), px(24.))),
+                    }),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| app::Wpui::new(window, cx)),
+            )
+            .unwrap();
+            cx.activate(true);
+        });
 }

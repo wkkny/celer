@@ -45,9 +45,9 @@ impl Wpui {
         let naming = matches!(mode, SidebarMode::NewGroup { naming: true, .. });
         self.sidebar_mode = mode;
         if naming {
-            window.focus(&self.group_name.focus_handle(cx));
+            window.focus(&self.group_name.focus_handle(cx), cx);
         } else if self.sidebar_mode != SidebarMode::Chats {
-            window.focus(&self.picker_search.focus_handle(cx));
+            window.focus(&self.picker_search.focus_handle(cx), cx);
         }
         cx.notify();
     }
@@ -126,7 +126,7 @@ impl Wpui {
         });
         panel.editing = Some(field);
         self.edit_input.update(cx, |e, cx| e.set_text(current.unwrap_or_default(), cx));
-        window.focus(&self.edit_input.focus_handle(cx));
+        window.focus(&self.edit_input.focus_handle(cx), cx);
         cx.notify();
     }
 

@@ -7,14 +7,12 @@
 
 use std::path::Path;
 
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::CVPixelBuffer;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AllocAnyThread, MainThreadMarker};
 use objc2_av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
 use objc2_core_media::{CMTime, kCMTimeZero};
-use objc2_core_video::{kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey};
+use objc2_core_video::{CVPixelBuffer, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey};
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
 /// `'420f'`: bi-planar YCbCr 4:2:0, full range. The only format GPUI's
@@ -25,7 +23,7 @@ pub struct VideoPlayer {
     player: Retained<AVPlayer>,
     item: Retained<AVPlayerItem>,
     output: Retained<AVPlayerItemVideoOutput>,
-    frame: Option<CVPixelBuffer>,
+    frame: Option<Retained<CVPixelBuffer>>,
     looping: bool,
 }
 
@@ -64,7 +62,7 @@ impl VideoPlayer {
     }
 
     /// The picture to show right now. Call once per frame while visible.
-    pub fn frame(&mut self) -> Option<CVPixelBuffer> {
+    pub fn frame(&mut self) -> Option<Retained<CVPixelBuffer>> {
         unsafe {
             let now = self.player.currentTime();
             if self.output.hasNewPixelBufferForItemTime(now) {
@@ -72,9 +70,7 @@ impl VideoPlayer {
                 if let Some(buffer) =
                     self.output.copyPixelBufferForItemTime_itemTimeForDisplay(now, &mut display_time)
                 {
-                    // The copy hands us a +1 reference; core-video takes it over.
-                    let raw = Retained::into_raw(buffer);
-                    self.frame = Some(CVPixelBuffer::wrap_under_create_rule(raw.cast()));
+                    self.frame = Some(buffer);
                 }
             }
             if self.looping && self.finished() {

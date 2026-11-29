@@ -42,14 +42,14 @@ impl Wpui {
             .collect();
         let Some(index) = items.iter().position(|i| i == id) else { return };
         self.viewer = Some(Viewer { chat: chat.to_string(), items, index });
-        window.focus(&self.viewer_focus);
+        window.focus(&self.viewer_focus, cx);
         self.show_current(cx);
     }
 
     pub(super) fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.viewer = None;
         self.playing.borrow_mut().take();
-        window.focus(&self.composer.focus_handle(cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -195,7 +195,11 @@ impl Wpui {
                         .tooltip(tip_key("Play / pause", "Space"))
                         .size_full()
                         .cursor_pointer()
-                        .child(gpui::surface(frame).size_full().object_fit(ObjectFit::Contain))
+                        .child(
+                            gpui::surface(gpui::SurfaceSource::Surface(frame.clone().into()))
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx))),
                 );
             }

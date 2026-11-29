@@ -52,14 +52,14 @@ impl Wpui {
         self.settings_open = true;
         self.palette = None;
         self.editing_name = false;
-        window.focus(&self.settings_focus);
+        window.focus(&self.settings_focus, cx);
         self.refresh_storage(cx);
         cx.notify();
     }
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
-        window.focus(&self.composer.focus_handle(cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -91,13 +91,13 @@ impl Wpui {
         let name = self.store.profile().0.unwrap_or_default();
         self.name_input.update(cx, |n, cx| n.set_text(name, cx));
         self.editing_name = true;
-        window.focus(&self.name_input.focus_handle(cx));
+        window.focus(&self.name_input.focus_handle(cx), cx);
         cx.notify();
     }
 
     pub(super) fn cancel_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_name = false;
-        window.focus(&self.settings_focus);
+        window.focus(&self.settings_focus, cx);
         cx.notify();
     }
 
