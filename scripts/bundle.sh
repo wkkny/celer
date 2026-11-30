@@ -36,9 +36,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# App icon from assets/icon.svg (Quick Look renders SVG to PNG).
+# App icon from assets/icon.svg, rendered with a transparent background
+# (Quick Look thumbnails would paint the corners white).
 TMP=$(mktemp -d)
-if qlmanage -t -s 1024 -o "$TMP" assets/icon.svg >/dev/null 2>&1 && [ -f "$TMP/icon.svg.png" ]; then
+if swift scripts/svg2png.swift assets/icon.svg "$TMP/icon.svg.png" 1024 && [ -f "$TMP/icon.svg.png" ]; then
   SET="$TMP/AppIcon.iconset"; mkdir -p "$SET"
   for s in 16 32 128 256 512; do
     sips -z $s $s "$TMP/icon.svg.png" --out "$SET/icon_${s}x${s}.png" >/dev/null
