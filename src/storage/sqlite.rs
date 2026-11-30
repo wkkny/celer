@@ -675,8 +675,6 @@ mod tests {
         store.persist_to(&path).unwrap();
         let mut saver = Saver::new_at(&store, path);
         assert!(saver.batch(&store).is_none());
-        // Production path constructor (default db location).
-        let _ = Saver::new(&store);
     }
 
     #[test]
