@@ -59,9 +59,29 @@ impl Celer {
         if self.palette().is_none() {
             return;
         }
+        // Docked (no chat open): it stays; Esc / ⌘K just clear the search.
+        if !self.showing_chat() {
+            crate::ui::fields::clear(&self.palette_input, window, cx);
+            self.refresh_palette(cx);
+            cx.notify();
+            return;
+        }
         self.set_overlay(None);
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
+    }
+
+    /// A chat is open on the right (so the switcher is a pop-up, not docked).
+    pub(super) fn showing_chat(&self) -> bool {
+        self.selected.as_ref().is_some_and(|jid| self.session.store.get(jid).is_some())
+    }
+
+    /// No chat open: show the switcher in its place, with the search focused.
+    pub(super) fn open_home_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::ui::fields::clear(&self.palette_input, window, cx);
+        self.set_overlay(Some(Overlay::Palette(Palette { results: Vec::new(), selected: 0 })));
+        self.refresh_palette(cx);
+        window.focus(&self.palette_input.read(cx).focus_handle(cx), cx);
     }
 
     /// Recomputes results for the current query.
@@ -192,7 +212,9 @@ impl Celer {
         cx.notify();
     }
 
-    pub(super) fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// `docked`: drawn in the empty main area (no chat open) instead of as a
+    /// pop-up over a dimmed window.
+    pub(super) fn render_palette(&self, docked: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette()?;
         let query = crate::ui::fields::value(&self.palette_input, cx);
         let view = cx.entity().downgrade();
@@ -300,24 +322,26 @@ impl Celer {
                 .child(what)
         };
 
-        Some(
+        let wrapper = if docked {
+            div().flex().flex_1().h_full().justify_center().items_start().pt(px(90.)).bg(theme::panel_header_bg())
+        } else {
             div()
                 .absolute()
                 .inset_0()
                 .flex()
                 .justify_center()
-                // Don't stretch the card to the window height (default cross-axis
-                // stretch left a huge empty slab under the footer).
                 .items_start()
                 .pt(px(90.))
-                // Heavy dim so the empty-state copy behind ("…start messaging.")
-                // doesn't read as part of the palette.
+                // Dim the chat behind so the pop-up reads as on top.
                 .bg(rgba(0x000000_b3))
                 .occlude()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
                 )
+        };
+        Some(
+            wrapper
                 .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_palette(-1, cx)))
                 .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_palette(1, cx)))
                 .capture_action(cx.listener(|this, _: &Escape, window, cx| this.close_palette(window, cx)))
@@ -377,7 +401,7 @@ impl Celer {
                                 .text_color(theme::text_secondary())
                                 .child(hint("↑↓", "navigate"))
                                 .child(hint("⏎", "open"))
-                                .child(hint("esc", "close")),
+                                .child(hint("esc", if docked { "clear" } else { "close" })),
                         ),
                 )
                 .into_any_element(),

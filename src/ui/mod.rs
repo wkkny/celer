@@ -1621,41 +1621,6 @@ impl Celer {
         )
     }
 
-    fn render_empty_state(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .h_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .bg(theme::panel_header_bg())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(96.))
-                    .rounded_full()
-                    .bg(theme::accent())
-                    .child(icon(Icon::MessageCircle, px(44.)).text_color(rgb(0xffffff))),
-            )
-            .child(
-                div()
-                    .text_size(px(28.))
-                    .text_color(theme::text_primary())
-                    .child("Celer for Desktop"),
-            )
-            .child(
-                div()
-                    .max_w(px(420.))
-                    .text_sm()
-                    .text_center()
-                    .text_color(theme::text_secondary())
-                    .child("Pick a conversation on the left to start messaging."),
-            )
-    }
 }
 
 impl Focusable for Celer {
@@ -1715,6 +1680,11 @@ impl Render for Celer {
             .text_color(theme::text_primary())
             .bg(theme::sidebar_bg());
 
+        // No chat open: the switcher takes the empty space, ready to type in.
+        if matches!(self.session.link, Link::Linked) && !self.showing_chat() && self.overlay.is_none() {
+            self.open_home_palette(window, cx);
+        }
+
         if !matches!(self.session.link, Link::Linked) {
             // The update pill too: people sit on this screen until they link.
             return root.child(self.render_onboarding(cx)).children(self.render_update_banner(cx));
@@ -1722,7 +1692,8 @@ impl Render for Celer {
 
         let main: AnyElement = match self.selected.as_ref().and_then(|jid| self.session.store.get(jid)) {
             Some(chat) => self.render_conversation(chat, cx).into_any_element(),
-            None => self.render_empty_state().into_any_element(),
+            // The ⌘K switcher, docked in the empty main area.
+            None => self.render_palette(true, cx).unwrap_or_else(|| div().flex_1().h_full().bg(theme::panel_header_bg()).into_any_element()),
         };
         let sidebar: AnyElement = if self.sidebar_mode == SidebarMode::Chats {
             self.render_sidebar(cx).into_any_element()
@@ -1736,8 +1707,8 @@ impl Render for Celer {
         // At most one overlay: settings, palette, or viewer.
         let overlay = if self.settings_open() {
             Some(self.render_settings(cx))
-        } else if self.palette().is_some() {
-            self.render_palette(cx)
+        } else if self.palette().is_some() && self.showing_chat() {
+            self.render_palette(false, cx)
         } else if self.viewer().is_some() {
             self.render_viewer(window, cx)
         } else {
