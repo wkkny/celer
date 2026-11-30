@@ -23,6 +23,7 @@ pub(crate) mod video;
 
 mod format;
 mod layers;
+mod link_prototype;
 mod updates;
 mod links;
 mod palette;
@@ -126,6 +127,8 @@ pub struct Celer {
     save_pending: bool,
     /// What's already on disk, so saves write only the chats that changed.
     saver: Saver,
+    /// PROTOTYPE: which link-page variant to show (`None` normally).
+    link_prototype: Option<link_prototype::LinkProto>,
     /// Where app updates stand (see `updates`).
     update: updates::UpdateState,
     /// "Log out" was clicked once and is waiting for a confirming click.
@@ -235,7 +238,8 @@ impl Celer {
             }
         });
 
-        let (wa, events) = wa::start();
+        let link_prototype = link_prototype::requested();
+        let (wa, events) = if link_prototype.is_some() { wa::detached() } else { wa::start() };
         let events_task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this.update(cx, |this, cx| this.handle_wa_event(event, cx)).is_err() {
@@ -244,11 +248,18 @@ impl Celer {
             }
         });
 
-        let store = Store::load();
+        // The prototype touches no real data: an empty store that is never saved.
+        let store = if link_prototype.is_some() { Store::default() } else { Store::load() };
         let saver = Saver::new(&store);
         // With an existing session we expect to connect straight away; show
         // the chat list (with a "Connecting…" banner) rather than a blank QR page.
-        let link = if wa::session_path().exists() { Link::Linked } else { Link::Starting };
+        let link = if link_prototype.is_some() {
+            link_prototype::fake_link(0)
+        } else if wa::session_path().exists() {
+            Link::Linked
+        } else {
+            Link::Starting
+        };
 
         let settings = crate::ui::settings::Settings::load();
 
@@ -295,12 +306,18 @@ impl Celer {
             save_pending: false,
             saver,
             update: updates::UpdateState::default(),
+            link_prototype,
             confirm_logout: false,
             wake: None,
             _events: events_task,
             _subscriptions: subscriptions,
         };
-        this.start_update_checks(cx);
+        if this.link_prototype.is_some() {
+            window.focus(&this.focus_handle, cx);
+            this.start_link_proto(cx);
+        } else {
+            this.start_update_checks(cx);
+        }
         this
     }
 
@@ -1917,6 +1934,9 @@ impl Render for Celer {
             .text_color(theme::text_primary())
             .bg(theme::sidebar_bg());
 
+        if self.link_prototype.is_some() {
+            return root.child(self.render_link_prototype(cx));
+        }
         if !matches!(self.session.link, Link::Linked) {
             return root.child(self.render_onboarding(cx));
         }

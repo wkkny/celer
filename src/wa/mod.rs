@@ -36,6 +36,14 @@ impl WaHandle {
     }
 }
 
+/// PROTOTYPE support: a handle and event stream with no WhatsApp behind
+/// them (commands go nowhere, no events arrive).
+pub fn detached() -> (WaHandle, Receiver<WaEvent>) {
+    let (commands, _) = async_channel::unbounded();
+    let (_, events) = async_channel::unbounded();
+    (WaHandle { commands }, events)
+}
+
 pub fn session_path() -> PathBuf {
     paths::data_dir().join("whatsapp.db")
 }
