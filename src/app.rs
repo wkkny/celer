@@ -29,7 +29,7 @@ use panels::{GroupPanel, SidebarMode};
 use viewer::Viewer;
 
 use crate::data::{self, Store};
-use crate::domain::model::{Chat, Delivery, ME, Media, MediaKind, Message, Quote};
+use crate::domain::model::{Chat, Delivery, Jid, Media, MediaKind, Message, MessageId, Quote, Reactor};
 use crate::icons::{Icon, icon};
 use crate::fields::{self, area, line};
 use crate::tooltip::{tip, tip_detail, tip_key};
@@ -86,7 +86,7 @@ pub struct Wpui {
     wa: WaHandle,
     link: Link,
     connection: Connection,
-    selected: Option<String>,
+    selected: Option<Jid>,
     filter: Filter,
     search: Entity<InputState>,
     composer: Entity<TextareaState>,
@@ -100,11 +100,11 @@ pub struct Wpui {
     /// Scroll the conversation to the newest message on the next render.
     jump_to_latest: bool,
     /// Media downloads in flight, as (chat, message id).
-    downloading: HashSet<(String, String)>,
+    downloading: HashSet<(Jid, MessageId)>,
     /// Videos whose first-frame preview is being (or was) made.
-    previews_requested: HashSet<(String, String)>,
+    previews_requested: HashSet<(Jid, MessageId)>,
     /// Downloads the user clicked on: open them when they land.
-    open_when_downloaded: HashSet<(String, String)>,
+    open_when_downloaded: HashSet<(Jid, MessageId)>,
     /// The message the next send replies to.
     replying: Option<ReplyDraft>,
     /// The emoji grid for typing is open.
@@ -134,7 +134,7 @@ pub struct Wpui {
     palette_input: Entity<InputState>,
     palette_scroll: UniformListScrollHandle,
     /// A message to scroll to once its conversation has been built.
-    pending_jump: Option<String>,
+    pending_jump: Option<MessageId>,
     /// The full-window media viewer, when open.
     viewer: Option<Viewer>,
     viewer_focus: FocusHandle,
@@ -159,13 +159,13 @@ pub struct Wpui {
     next_local_id: u64,
     save_pending: bool,
     /// Chats whose profile picture has been requested this session.
-    avatars_requested: HashSet<String>,
+    avatars_requested: HashSet<Jid>,
     /// "Log out" was clicked once and is waiting for a confirming click.
     confirm_logout: bool,
     /// Expiry tasks for inbound typing indicators, keyed by (chat, sender).
-    typing_timeouts: HashMap<(String, String), Task<()>>,
+    typing_timeouts: HashMap<(Jid, Jid), Task<()>>,
     /// The chat we've sent "composing" to and not yet "paused".
-    composing: Option<String>,
+    composing: Option<Jid>,
     /// Clears outbound composing after the composer goes idle.
     composing_pause: Option<Task<()>>,
     _events: Task<()>,
@@ -228,7 +228,7 @@ impl Wpui {
                 FieldEvent::PressEnter { secondary: false, shift: false } => {
                     this.refresh_chat_rows(cx);
                     if let Some(row) = this.chat_rows.first() {
-                        let jid = row.jid.to_string();
+                        let jid = row.jid.clone();
                         fields::clear(search, window, cx);
                         this.open_chat(jid, window, cx);
                     }
@@ -253,7 +253,7 @@ impl Wpui {
                     window.activate_window();
                     cx.activate(true);
                     this.sidebar_mode = SidebarMode::Chats;
-                    this.open_chat(chat, window, cx);
+                    this.open_chat(Jid::new(chat), window, cx);
                 });
                 if ok.is_err() {
                     break;
@@ -353,7 +353,7 @@ impl Wpui {
 
     fn handle_wa_event(&mut self, event: WaEvent, cx: &mut Context<Self>) {
         // Work out up front which cached views this event invalidates.
-        let selected = self.selected.as_deref();
+        let selected = self.selected.as_ref();
         let (lists_changed, open_chat_changed) = match &event {
             WaEvent::Qr(_) | WaEvent::Paired | WaEvent::Connected | WaEvent::Disconnected => {
                 (false, false)
@@ -362,26 +362,26 @@ impl Wpui {
             WaEvent::Deleted { chat, .. }
             | WaEvent::Edited { chat, .. }
             | WaEvent::Removed { chat, .. }
-            | WaEvent::ChatCleared { chat, .. } => (true, Some(chat.as_str()) == selected),
+            | WaEvent::ChatCleared { chat, .. } => (true, selected == Some(chat)),
             WaEvent::Profile { .. } => (false, false),
             WaEvent::GroupCreated { .. } | WaEvent::GroupLeft { .. } | WaEvent::GroupInfo(_) => (true, true),
             WaEvent::NumberChecked { .. } | WaEvent::Notice(_) | WaEvent::InviteLink { .. } => (false, false),
-            WaEvent::Reaction { chat, .. } => (false, Some(chat.as_str()) == selected),
+            WaEvent::Reaction { chat, .. } => (false, selected == Some(chat)),
             WaEvent::LoggedOut | WaEvent::History { .. } | WaEvent::Names(..) | WaEvent::Aliases(_) => {
                 (true, true)
             }
             WaEvent::Messages(messages) => {
-                (true, messages.iter().any(|m| Some(m.chat.as_str()) == selected))
+                (true, messages.iter().any(|m| selected == Some(&m.chat)))
             }
             WaEvent::Receipt { chat, .. }
             | WaEvent::ReadElsewhere { chat }
             | WaEvent::Sent { chat, .. }
             | WaEvent::SendFailed { chat, .. }
-            | WaEvent::MediaDownloaded { chat, .. } => (true, Some(chat.as_str()) == selected),
-            WaEvent::Typing { chat, .. } => (true, Some(chat.as_str()) == selected),
+            | WaEvent::MediaDownloaded { chat, .. } => (true, selected == Some(chat)),
+            WaEvent::Typing { chat, .. } => (true, selected == Some(chat)),
             // A member's picture also shows beside their bubbles in an open group.
             WaEvent::Avatar { chat, .. } => {
-                (true, selected.is_some_and(|s| s == chat.as_str() || s.ends_with("@g.us")))
+                (true, selected.is_some_and(|s| s == chat || s.is_group()))
             }
         };
         // Avatar replies arrive by the hundred; only look for more work on
@@ -438,7 +438,7 @@ impl Wpui {
                 for m in messages {
                     let chat = m.chat.clone();
                     // "Open" means on screen and looked at, not just selected.
-                    let open = focused && self.selected.as_deref() == Some(chat.as_str());
+                    let open = focused && self.selected.as_ref() == Some(&chat);
                     let incoming = !m.from_me;
                     // Old messages delivered in a batch on reconnect stay quiet.
                     let fresh = data::now() - m.timestamp < 120;
@@ -448,7 +448,7 @@ impl Wpui {
                         if open {
                             opened_chat_receipts.push(receipt);
                         } else if fresh {
-                            self.notify_message(&chat, sender_jid.as_deref(), sender_name.as_deref(), &text);
+                            self.notify_message(&chat, sender_jid.as_ref(), sender_name.as_deref(), &text);
                         }
                     }
                 }
@@ -492,7 +492,7 @@ impl Wpui {
             }
             WaEvent::ChatCleared { chat, deleted } => {
                 self.store.clear_chat(&chat, deleted);
-                if deleted && self.selected.as_deref() == Some(chat.as_str()) {
+                if deleted && self.selected.as_ref() == Some(&chat) {
                     self.selected = None;
                     self.conversation = None;
                 }
@@ -621,7 +621,7 @@ impl Wpui {
     }
 
     /// Posts a notification for a new incoming message.
-    fn notify_message(&self, chat: &str, sender_jid: Option<&str>, sender_name: Option<&str>, text: &str) {
+    fn notify_message(&self, chat: &Jid, sender_jid: Option<&Jid>, sender_name: Option<&str>, text: &str) {
         if !self.settings.notifications {
             return;
         }
@@ -634,7 +634,7 @@ impl Wpui {
             }
             None => (c.display_name(), body),
         };
-        notify::show(chat, &title, &body, self.settings.notification_sound);
+        notify::show(chat.as_str(), &title, &body, self.settings.notification_sound);
     }
 
     /// Keeps the Dock badge in step with the unread total.
@@ -703,7 +703,7 @@ impl Wpui {
 
     /// Asks for profile pictures of chats that don't have a fresh one yet.
     fn request_avatars(&mut self) {
-        let wanted: Vec<String> = self
+        let wanted: Vec<Jid> = self
             .store
             .stale_avatars()
             .into_iter()
@@ -753,7 +753,7 @@ impl Wpui {
             .sorted()
             .into_iter()
             .filter(|chat| {
-                !chat.messages.is_empty() || chat.is_group() || self.selected.as_deref() == Some(chat.jid.as_str())
+                !chat.messages.is_empty() || chat.is_group() || self.selected.as_ref() == Some(&chat.jid)
             })
             .filter(|chat| match self.filter {
                 Filter::All => true,
@@ -763,7 +763,7 @@ impl Wpui {
             .filter(|chat| {
                 query.is_empty()
                     || chat.display_name().to_lowercase().contains(&query)
-                    || chat.jid.contains(&query)
+                    || chat.jid.as_str().contains(&query)
                     || chat.messages.iter().any(|m| m.text.to_lowercase().contains(&query))
             })
             .map(|chat| ChatRow::new(chat, &self.store))
@@ -772,7 +772,7 @@ impl Wpui {
     }
 
     /// Fetches photos and stickers among the open chat's latest messages.
-    fn auto_download(&mut self, jid: &str) {
+    fn auto_download(&mut self, jid: &Jid) {
         let Some(chat) = self.store.get(jid) else { return };
         let wanted: Vec<_> = chat
             .messages
@@ -792,14 +792,14 @@ impl Wpui {
         }
     }
 
-    fn start_download(&mut self, chat: &str, id: &str, media: &Media) -> bool {
+    fn start_download(&mut self, chat: &Jid, id: &MessageId, media: &Media) -> bool {
         let Some(source) = media.source.clone() else { return false };
-        if !self.downloading.insert((chat.to_string(), id.to_string())) {
+        if !self.downloading.insert((chat.clone(), id.clone())) {
             return true; // already on its way
         }
         self.wa.send(WaCommand::Download {
-            chat: chat.to_string(),
-            id: id.to_string(),
+            chat: chat.clone(),
+            id: id.clone(),
             kind: media.kind,
             source,
             dest: data::media_file_path(chat, id, media),
@@ -809,11 +809,11 @@ impl Wpui {
     }
 
     /// Click on a media message: open it, or fetch it and then open it.
-    fn activate_media(&mut self, chat: &str, id: &str, cx: &mut Context<Self>) {
+    fn activate_media(&mut self, chat: &Jid, id: &MessageId, cx: &mut Context<Self>) {
         let Some(media) = self
             .store
             .get(chat)
-            .and_then(|c| c.messages.iter().rev().find(|m| m.id == id))
+            .and_then(|c| c.messages.iter().rev().find(|m| m.id == *id))
             .and_then(|m| m.media.clone())
         else {
             return;
@@ -826,7 +826,7 @@ impl Wpui {
         }
         if self.is_viewable(chat, id) {
             if let Some(window) = cx.active_window() {
-                let (view, chat, id) = (cx.entity(), chat.to_string(), id.to_string());
+                let (view, chat, id) = (cx.entity(), chat.clone(), id.clone());
                 let _ = window.update(cx, |_, window, cx| {
                     view.update(cx, |this, cx| this.open_viewer(&chat, &id, window, cx))
                 });
@@ -842,17 +842,17 @@ impl Wpui {
             m.unavailable = false; // a click is a retry
         }
         if self.start_download(chat, id, &media) {
-            self.open_when_downloaded.insert((chat.to_string(), id.to_string()));
+            self.open_when_downloaded.insert((chat.clone(), id.clone()));
         }
         cx.notify();
     }
 
     /// Plays a downloaded video in the viewer, stopping any other one.
-    fn play_video(&mut self, chat: &str, id: &str, path: &std::path::Path, kind: Option<MediaKind>) {
+    fn play_video(&mut self, chat: &Jid, id: &MessageId, path: &std::path::Path, kind: Option<MediaKind>) {
         let looping = kind == Some(MediaKind::Gif);
         *self.playing.borrow_mut() = VideoPlayer::play(path, looping).map(|player| Playing {
-            chat: chat.to_string(),
-            id: id.to_string(),
+            chat: chat.clone(),
+            id: id.clone(),
             player,
         });
         // Fall back to the system player if AVFoundation can't open it.
@@ -911,13 +911,13 @@ impl Wpui {
         }
     }
 
-    fn open_chat(&mut self, jid: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_chat(&mut self, jid: Jid, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_composing();
         let Some(chat) = self.store.get_mut(&jid) else { return };
         let receipts = chat.unread_receipts();
         chat.unread = 0;
         let name = chat.display_name();
-        notify::clear(&jid);
+        notify::clear(jid.as_str());
         self.update_badge();
         if !receipts.is_empty() {
             self.wa.send(WaCommand::MarkRead { chat: jid.clone(), messages: receipts });
@@ -941,8 +941,8 @@ impl Wpui {
 
     fn apply_typing(
         &mut self,
-        chat: String,
-        sender: String,
+        chat: Jid,
+        sender: Jid,
         typing: bool,
         recording: bool,
         cx: &mut Context<Self>,
@@ -972,7 +972,7 @@ impl Wpui {
             self.stop_composing();
             return;
         }
-        if self.composing.as_deref() != Some(chat.as_str()) {
+        if self.composing.as_ref() != Some(&chat) {
             // The open chat can change without `open_chat` (e.g. a new
             // group), so pause wherever we were composing before.
             self.stop_composing();
@@ -992,7 +992,7 @@ impl Wpui {
         }
     }
 
-    fn quote_target(&self, chat: &str, id: &str) -> Option<QuoteTarget> {
+    fn quote_target(&self, chat: &Jid, id: &MessageId) -> Option<QuoteTarget> {
         let m = self.store.message(chat, id)?;
         Some(QuoteTarget {
             id: m.id.clone(),
@@ -1002,7 +1002,7 @@ impl Wpui {
         })
     }
 
-    fn start_reply(&mut self, chat: &str, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_reply(&mut self, chat: &Jid, id: &MessageId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.quote_target(chat, id) else { return };
         let (name, color) = if target.from_me {
             ("You".to_string(), theme::accent_dark())
@@ -1018,43 +1018,43 @@ impl Wpui {
                 ),
             }
         };
-        self.replying = Some(ReplyDraft { chat: chat.to_string(), target, name: name.into(), color });
+        self.replying = Some(ReplyDraft { chat: chat.clone(), target, name: name.into(), color });
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
     /// Toggles our `emoji` reaction on a message.
-    fn react(&mut self, chat: &str, id: &str, emoji: &str, cx: &mut Context<Self>) {
+    fn react(&mut self, chat: &Jid, id: &MessageId, emoji: &str, cx: &mut Context<Self>) {
         let Some(target) = self.quote_target(chat, id) else { return };
         let current = self
             .store
             .message(chat, id)
-            .and_then(|m| m.reactions.iter().find(|r| r.sender == ME).map(|r| r.emoji.clone()));
+            .and_then(|m| m.reactions.iter().find(|r| r.sender == Reactor::Me).map(|r| r.emoji.clone()));
         let emoji = if current.as_deref() == Some(emoji) { String::new() } else { emoji.to_string() };
         self.reaction_picker.borrow_mut().take();
         // Show it straight away; the server echo is idempotent.
-        self.store.apply_reaction(chat, id, ME, &emoji);
-        self.wa.send(WaCommand::React { chat: chat.to_string(), target, emoji });
+        self.store.apply_reaction(chat, id, &Reactor::Me, &emoji);
+        self.wa.send(WaCommand::React { chat: chat.clone(), target, emoji });
         self.conversation_dirty = true;
         self.schedule_save(cx);
         cx.notify();
     }
 
-    fn ask_delete(&mut self, _chat: &str, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        *self.reaction_picker.borrow_mut() = Some(Picker { id: id.to_string(), mode: PickerMode::Delete });
+    fn ask_delete(&mut self, _chat: &Jid, id: &MessageId, _window: &mut Window, cx: &mut Context<Self>) {
+        *self.reaction_picker.borrow_mut() = Some(Picker { id: id.clone(), mode: PickerMode::Delete });
         cx.notify();
     }
 
     /// Deletes a message here (and on your phone) or, for your own recent
     /// messages, for everyone.
-    fn delete_message(&mut self, chat: &str, id: &str, everyone: bool, cx: &mut Context<Self>) {
+    fn delete_message(&mut self, chat: &Jid, id: &MessageId, everyone: bool, cx: &mut Context<Self>) {
         self.reaction_picker.borrow_mut().take();
         let Some(m) = self.store.message(chat, id).cloned() else { return };
         // Not yet on the server: nothing to tell anyone, just drop it.
-        let sent = !m.id.starts_with("local-");
+        let sent = !m.id.as_str().starts_with("local-");
         if everyone && sent {
             self.store.mark_deleted(chat, id);
-            self.wa.send(WaCommand::DeleteForEveryone { chat: chat.to_string(), id: id.to_string() });
+            self.wa.send(WaCommand::DeleteForEveryone { chat: chat.clone(), id: id.clone() });
         } else {
             if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()).filter(|_| !m.from_me) {
                 let _ = std::fs::remove_file(file);
@@ -1062,8 +1062,8 @@ impl Wpui {
             self.store.remove_message(chat, id);
             if sent {
                 self.wa.send(WaCommand::DeleteForMe {
-                    chat: chat.to_string(),
-                    id: id.to_string(),
+                    chat: chat.clone(),
+                    id: id.clone(),
                     from_me: m.from_me,
                     sender_jid: m.sender_jid.clone(),
                     timestamp: m.timestamp,
@@ -1076,12 +1076,12 @@ impl Wpui {
         cx.notify();
     }
 
-    fn toggle_reaction_picker(&mut self, _chat: &str, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_reaction_picker(&mut self, _chat: &Jid, id: &MessageId, _window: &mut Window, cx: &mut Context<Self>) {
         let mut picker = self.reaction_picker.borrow_mut();
-        *picker = if picker.as_ref().is_some_and(|p| p.id == id) {
+        *picker = if picker.as_ref().is_some_and(|p| &p.id == id) {
             None
         } else {
-            Some(Picker { id: id.to_string(), mode: PickerMode::Quick })
+            Some(Picker { id: id.clone(), mode: PickerMode::Quick })
         };
         cx.notify();
     }
@@ -1124,7 +1124,7 @@ impl Wpui {
     }
 
     /// Scrolls the conversation to a quoted message, if it's loaded.
-    fn jump_to_message(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn jump_to_message(&mut self, id: &MessageId, cx: &mut Context<Self>) {
         if let Some(view) = &self.conversation
             && let Some(ix) = view.rows.iter().position(|r| matches!(r, MessageRow::Bubble { id: rid, .. } if rid == id))
         {
@@ -1157,7 +1157,7 @@ impl Wpui {
         let mut quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
         for path in paths.into_iter().filter(|p| p.is_file()) {
             self.next_local_id += 1;
-            let local_id = format!("local-{}-{}", data::now(), self.next_local_id);
+            let local_id = MessageId::new(format!("local-{}-{}", data::now(), self.next_local_id));
             let kind = data::kind_for_path(&path);
             let (width, height) = match kind {
                 MediaKind::Image => image::image_dimensions(&path).map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None)),
@@ -1254,7 +1254,7 @@ impl Wpui {
     }
 
     /// Saves a video's first frame as its preview image (in the background).
-    fn make_video_preview(&mut self, chat: String, id: String, file: std::path::PathBuf, cx: &mut Context<Self>) {
+    fn make_video_preview(&mut self, chat: Jid, id: MessageId, file: std::path::PathBuf, cx: &mut Context<Self>) {
         if !self.previews_requested.insert((chat.clone(), id.clone())) {
             return;
         }
@@ -1286,7 +1286,7 @@ impl Wpui {
     fn send_saved(&mut self, media: Media, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone() else { return };
         self.next_local_id += 1;
-        let local_id = format!("local-{}-{}", data::now(), self.next_local_id);
+        let local_id = MessageId::new(format!("local-{}-{}", data::now(), self.next_local_id));
         let label = if media.kind == MediaKind::Sticker { "Sticker" } else { "GIF" };
         let mut echo = media.clone();
         echo.caption = None;
@@ -1325,7 +1325,7 @@ impl Wpui {
             return;
         }
         self.next_local_id += 1;
-        let local_id = format!("local-{}-{}", data::now(), self.next_local_id);
+        let local_id = MessageId::new(format!("local-{}-{}", data::now(), self.next_local_id));
         let quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
         self.store.add_local(
             &jid,
@@ -1573,7 +1573,7 @@ impl Wpui {
             Connection::Offline => Some(("Offline, reconnecting…", rgb(0xc2410c))),
         };
         let has_any_chat = self.store.has_chats();
-        let selected: Option<SharedString> = self.selected.clone().map(Into::into);
+        let selected = self.selected.clone();
         let view = cx.entity().downgrade();
 
         div()
@@ -1817,8 +1817,8 @@ impl Wpui {
         let typing = self.store.typing_label(chat);
         let status: SharedString = if chat.is_group() {
             "Group".into()
-        } else if chat.jid.ends_with("@s.whatsapp.net") {
-            format!("+{}", chat.jid.split('@').next().unwrap_or_default()).into()
+        } else if let Some(phone) = chat.jid.phone() {
+            phone.into()
         } else {
             SharedString::default()
         };
@@ -1826,7 +1826,7 @@ impl Wpui {
         let messages: AnyElement = match &self.conversation {
             Some(conversation) => {
                 let rows = conversation.rows.clone();
-                let chat_jid = SharedString::from(conversation.jid.clone());
+                let chat_jid = conversation.jid.clone();
                 let view = cx.entity().downgrade();
                 let picker = self.reaction_picker.clone();
                 let quick: Rc<Vec<SharedString>> =
@@ -1947,8 +1947,8 @@ impl Wpui {
     /// The message box: a floating white card on the chat background, with
     /// the reply preview inside it, emoji on the left, attach on the right,
     /// and a round send button beside it.
-    fn render_composer(&self, chat: &str, can_send: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let reply = self.replying.as_ref().filter(|r| r.chat == chat);
+    fn render_composer(&self, chat: &Jid, can_send: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let reply = self.replying.as_ref().filter(|r| &r.chat == chat);
         let field_button = |id: &'static str, glyph: Icon, active: bool| {
             div()
                 .id(id)
@@ -2149,7 +2149,8 @@ impl Wpui {
         };
         let customizing = picker.as_ref().is_some_and(|p| p.mode == PickerMode::Customize);
         let quick: Vec<SharedString> = self.store.quick_reactions().into_iter().map(SharedString::from).collect();
-        let id = picker.map(|p| p.id).unwrap_or_default();
+        // The message being reacted to; none while picking emoji to type.
+        let target: Option<MessageId> = picker.map(|p| p.id);
         let header = div()
             .flex()
             .items_center()
@@ -2229,7 +2230,7 @@ impl Wpui {
                 .child(div().flex().flex_wrap().children(emojis.iter().map(|emoji| {
                     let e = SharedString::from(*emoji);
                     let chosen = customizing && quick.contains(&e);
-                    let (chat, id) = (chat.clone(), id.clone());
+                    let (chat, target) = (chat.clone(), target.clone());
                     div()
                         .id(SharedString::from(format!("g-{emoji}")))
                         .flex()
@@ -2249,8 +2250,8 @@ impl Wpui {
                                 window.focus(&this.composer.read(cx).focus_handle(cx), cx);
                             } else if customizing {
                                 this.toggle_quick_reaction(&e, cx);
-                            } else {
-                                this.react(&chat, &id, &e, cx);
+                            } else if let Some(id) = &target {
+                                this.react(&chat, id, &e, cx);
                             }
                         }))
                 })))
@@ -2381,7 +2382,7 @@ impl Render for Wpui {
             return root.child(self.render_onboarding(cx));
         }
 
-        let main: AnyElement = match self.selected.as_deref().and_then(|jid| self.store.get(jid)) {
+        let main: AnyElement = match self.selected.as_ref().and_then(|jid| self.store.get(jid)) {
             Some(chat) => self.render_conversation(chat, cx).into_any_element(),
             None => self.render_empty_state().into_any_element(),
         };
@@ -2420,7 +2421,7 @@ fn chat_color(chat: &Chat) -> Rgba {
         0x25a18e, 0x7c3aed, 0xe76f51, 0x2a9d8f, 0xd97706, 0x0ea5e9, 0xdb2777, 0x475569,
         0x65a30d, 0xc2410c,
     ];
-    let hash = chat.jid.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    let hash = chat.jid.as_str().bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
     rgb(PALETTE[hash as usize % PALETTE.len()])
 }
 
@@ -2525,7 +2526,7 @@ fn date_chip(label: &str) -> impl IntoElement {
 
 /// A reply being written: which message, and how to label it.
 struct ReplyDraft {
-    chat: String,
+    chat: Jid,
     target: QuoteTarget,
     name: SharedString,
     color: Rgba,
@@ -2541,7 +2542,7 @@ enum ComposerTab {
 /// The reaction picker open on a message.
 #[derive(Clone, PartialEq)]
 struct Picker {
-    id: String,
+    id: MessageId,
     mode: PickerMode,
 }
 
@@ -2558,7 +2559,7 @@ enum PickerMode {
 }
 
 /// Looping, silent players for GIFs in view: ((chat, id), player).
-type GifPlayers = Vec<((String, String), VideoPlayer)>;
+type GifPlayers = Vec<((Jid, MessageId), VideoPlayer)>;
 
 /// Keeps at most this many GIFs playing; the least recently drawn stop.
 const MAX_GIF_PLAYERS: usize = 12;
@@ -2566,8 +2567,8 @@ const MAX_GIF_PLAYERS: usize = 12;
 /// The current frame of an inline GIF, starting its player if needed.
 fn gif_frame(
     pool: &Rc<RefCell<GifPlayers>>,
-    chat: &str,
-    id: &str,
+    chat: &Jid,
+    id: &MessageId,
     file: &std::path::Path,
     window: &mut Window,
 ) -> Option<objc2::rc::Retained<objc2_core_video::CVPixelBuffer>> {
@@ -2575,7 +2576,7 @@ fn gif_frame(
     let pos = pool.iter().position(|((c, i), _)| c == chat && i == id);
     let entry = match pos {
         Some(pos) => pool.remove(pos),
-        None => ((chat.to_string(), id.to_string()), VideoPlayer::play(file, true)?),
+        None => ((chat.clone(), id.clone()), VideoPlayer::play(file, true)?),
     };
     pool.insert(0, entry);
     pool.truncate(MAX_GIF_PLAYERS);
@@ -2586,19 +2587,19 @@ fn gif_frame(
 
 /// An inline video and the message it belongs to.
 struct Playing {
-    chat: String,
-    id: String,
+    chat: Jid,
+    id: MessageId,
     player: VideoPlayer,
 }
 
 struct ConversationView {
-    jid: String,
+    jid: Jid,
     rows: Rc<Vec<MessageRow>>,
     list: ListState,
 }
 
 struct ChatRow {
-    jid: SharedString,
+    jid: Jid,
     name: SharedString,
     preview: SharedString,
     time: SharedString,
@@ -2630,7 +2631,7 @@ impl ChatRow {
             None => String::new(),
         };
         Self {
-            jid: chat.jid.clone().into(),
+            jid: chat.jid.clone(),
             name: chat.display_name().into(),
             preview: preview.into(),
             time: last.map(|m| data::list_time(m.timestamp)).unwrap_or_default().into(),
@@ -2652,7 +2653,7 @@ impl ChatRow {
 enum MessageRow {
     Date(SharedString),
     Bubble {
-        id: String,
+        id: MessageId,
         text: SharedString,
         time: SharedString,
         from_me: bool,
@@ -2677,7 +2678,7 @@ enum MessageRow {
 
 #[derive(Clone, PartialEq)]
 struct QuoteRow {
-    id: String,
+    id: MessageId,
     name: SharedString,
     color: Rgba,
     text: SharedString,
@@ -2728,12 +2729,12 @@ struct SenderLabel {
 }
 
 /// Each group member keeps one colour, like on the phone.
-fn sender_color(key: &str) -> Rgba {
+fn sender_color(key: &Jid) -> Rgba {
     const PALETTE: [u32; 12] = [
         0x1f7aec, 0xc2410c, 0x7c3aed, 0x0f766e, 0xbe185d, 0xa16207, 0x15803d, 0x4338ca,
         0xb91c1c, 0x0369a1, 0x9333ea, 0x047857,
     ];
-    let hash = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    let hash = key.as_str().bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
     rgb(PALETTE[hash as usize % PALETTE.len()])
 }
 
@@ -2837,7 +2838,7 @@ fn format_duration(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn message_rows(chat: &Chat, downloading: &HashSet<(String, String)>, store: &Store) -> Vec<MessageRow> {
+fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &Store) -> Vec<MessageRow> {
     if chat.messages.is_empty() {
         return vec![MessageRow::Date("No messages here yet".into())];
     }
@@ -2862,7 +2863,7 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(String, String)>, store: &St
                     None => data::SenderName {
                         name: m.sender_name.clone().unwrap_or_else(|| "Unknown member".into()),
                         phone: None,
-                        key: String::new(),
+                        key: Jid::new(""),
                     },
                 };
                 SenderLabel {
@@ -2890,12 +2891,10 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(String, String)>, store: &St
         });
         let mut reactions: Vec<ReactionChip> = Vec::new();
         for r in &m.reactions {
-            let who = if r.sender == ME {
-                "You".to_string()
-            } else if is_group {
-                store.sender_name(&r.sender, None).name
-            } else {
-                chat.display_name()
+            let who = match &r.sender {
+                Reactor::Me => "You".to_string(),
+                Reactor::Member(jid) if is_group => store.sender_name(jid, None).name,
+                Reactor::Member(_) => chat.display_name(),
             };
             match reactions.iter_mut().find(|c| c.emoji.as_ref() == r.emoji) {
                 Some(chip) => {
@@ -2904,7 +2903,7 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(String, String)>, store: &St
                 }
                 None => reactions.push(ReactionChip { emoji: r.emoji.clone().into(), count: 1, mine: false, who: vec![who] }),
             }
-            if r.sender == ME
+            if r.sender == Reactor::Me
                 && let Some(chip) = reactions.iter_mut().find(|c| c.emoji.as_ref() == r.emoji)
             {
                 chip.mine = true;
@@ -2937,7 +2936,7 @@ const SENDER_AVATAR: f32 = 28.;
 
 fn message_row(
     row: &MessageRow,
-    chat: &SharedString,
+    chat: &Jid,
     view: &WeakEntity<Wpui>,
     picker: Option<&Picker>,
     quick: &[SharedString],
@@ -2989,7 +2988,7 @@ fn name_initials(name: &str) -> String {
 
 fn message_row_inner(
     row: &MessageRow,
-    chat: &SharedString,
+    chat: &Jid,
     view: &WeakEntity<Wpui>,
     picker: Option<&Picker>,
     quick: &[SharedString],
@@ -3055,7 +3054,7 @@ fn message_row_inner(
             }
             let fg = if from_me { rgb(0xffffff) } else { theme::text_primary() };
             let activate = {
-                let (view, chat, id) = (view.clone(), chat.to_string(), id.clone());
+                let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
                 move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
                     let _ = view.update(cx, |this, cx| this.activate_media(&chat, &id, cx));
                 }
@@ -3221,8 +3220,8 @@ fn message_row_inner(
 
             let group = SharedString::from(format!("row-{id}"));
             let call = {
-                let (view, chat, id) = (view.clone(), chat.to_string(), id.clone());
-                move |f: fn(&mut Wpui, &str, &str, &mut Window, &mut Context<Wpui>)| {
+                let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
+                move |f: fn(&mut Wpui, &Jid, &MessageId, &mut Window, &mut Context<Wpui>)| {
                     let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
                     move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
                         let _ = view.update(cx, |this, cx| f(this, &chat, &id, window, cx));
@@ -3230,7 +3229,7 @@ fn message_row_inner(
                 }
             };
             let react = {
-                let (view, chat, id) = (view.clone(), chat.to_string(), id.clone());
+                let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
                 move |emoji: SharedString| {
                     let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
                     move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
@@ -3254,7 +3253,7 @@ fn message_row_inner(
             let toolbar = if picker_mode == Some(PickerMode::Delete) {
                 let view_out = view.clone();
                 let choice = |key: &'static str, label: &'static str, danger: bool, everyone: Option<bool>| {
-                    let (view, chat, id) = (view.clone(), chat.to_string(), id.clone());
+                    let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
                     div()
                         .id(SharedString::from(format!("{key}-{id}")))
                         .px_2()
@@ -3467,7 +3466,7 @@ fn sender_label(sender: SenderLabel) -> gpui::Div {
 }
 
 /// The picture part of an image, video, GIF, sticker or location bubble.
-fn media_image(m: &MediaRow, id: &str, width: f32, height: f32, rounded: bool) -> AnyElement {
+fn media_image(m: &MediaRow, id: &MessageId, width: f32, height: f32, rounded: bool) -> AnyElement {
     let placeholder_icon = match m.kind {
         MediaKind::Video | MediaKind::Gif => Icon::Video,
         MediaKind::Sticker => Icon::Sticker,
@@ -3687,7 +3686,7 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Wpui>) -> AnyElement
     };
 
     div()
-        .id(row.jid.clone())
+        .id(SharedString::from(row.jid.as_str()))
         .flex()
         .w_full()
         .items_center()
@@ -3698,7 +3697,7 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Wpui>) -> AnyElement
         .when(selected, |el| el.bg(theme::row_selected()))
         .when(!selected, |el| el.hover(|s| s.bg(theme::row_hover())))
         .on_click(move |_, window, cx| {
-            let jid = jid.to_string();
+            let jid = jid.clone();
             let _ = view.update(cx, |this, cx| this.open_chat(jid, window, cx));
         })
         .child(avatar_from(row.initials.clone(), row.color, row.avatar.clone(), 48.))

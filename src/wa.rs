@@ -17,7 +17,8 @@ use whatsapp_rust::ChatStateType;
 use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::data;
-use crate::domain::model::{Delivery, LinkPreview, ME, Media, MediaKind, MediaSource, Quote, Reaction};
+use crate::domain::ids::{Jid as AppJid, MessageId, Reactor};
+use crate::domain::model::{Delivery, LinkPreview, Media, MediaKind, MediaSource, Quote, Reaction};
 
 pub use crate::domain::model::{HistoryChat, NameKind, WaMessage};
 
@@ -28,7 +29,7 @@ pub enum WaEvent {
     Paired,
     Connected,
     /// Our own JIDs (phone number, private id), to recognise ourselves.
-    Me(Vec<String>),
+    Me(Vec<AppJid>),
     /// Our own display name and profile picture.
     Profile { name: String, avatar: Option<PathBuf> },
     Disconnected,
@@ -37,98 +38,98 @@ pub enum WaEvent {
     /// A chunk of the one-time history transfer after linking. `progress` is
     /// WhatsApp's 0-100 estimate, when the chunk carries one.
     History { chats: Vec<HistoryChat>, progress: Option<u32> },
-    Names(NameKind, Vec<(String, String)>),
+    Names(NameKind, Vec<(AppJid, String)>),
     /// Private ids (`@lid`) and the phone-number JIDs they stand for.
-    Aliases(Vec<(String, String)>),
+    Aliases(Vec<(AppJid, AppJid)>),
     Receipt {
-        chat: String,
-        ids: Vec<String>,
+        chat: AppJid,
+        ids: Vec<MessageId>,
         delivery: Delivery,
     },
     /// We read this chat on another device.
-    ReadElsewhere { chat: String },
+    ReadElsewhere { chat: AppJid },
     /// `sender` is composing (`typing`) or recording audio in `chat`.
     Typing {
-        chat: String,
-        sender: String,
+        chat: AppJid,
+        sender: AppJid,
         typing: bool,
         recording: bool,
     },
     /// A chat's profile picture was checked: `Some(path)` is the cached image,
     /// `None` means there's no picture (or it's hidden by privacy settings).
-    Avatar { chat: String, path: Option<PathBuf> },
+    Avatar { chat: AppJid, path: Option<PathBuf> },
     /// A requested media download finished (`path`) or failed (`None`).
-    MediaDownloaded { chat: String, id: String, path: Option<PathBuf> },
+    MediaDownloaded { chat: AppJid, id: MessageId, path: Option<PathBuf> },
     /// Result of a number lookup: the chat id if they use WhatsApp.
-    NumberChecked { number: String, jid: Option<String> },
+    NumberChecked { number: String, jid: Option<AppJid> },
     /// A group we just created.
-    GroupCreated { jid: String, subject: String },
+    GroupCreated { jid: AppJid, subject: String },
     GroupInfo(GroupInfo),
     /// A group we left.
-    GroupLeft { jid: String },
+    GroupLeft { jid: AppJid },
     /// A short message for the user (errors, confirmations).
     Notice(String),
     /// The group invite link, fetched on request.
     InviteLink { link: String },
     /// A message was deleted for everyone.
-    Deleted { chat: String, id: String },
+    Deleted { chat: AppJid, id: MessageId },
     /// A message was edited by its sender.
-    Edited { chat: String, id: String, text: String },
+    Edited { chat: AppJid, id: MessageId, text: String },
     /// "Delete for me" on another device: drop the message here too.
-    Removed { chat: String, id: String },
+    Removed { chat: AppJid, id: MessageId },
     /// A chat was cleared (messages gone) or deleted on another device.
-    ChatCleared { chat: String, deleted: bool },
+    ChatCleared { chat: AppJid, deleted: bool },
     /// `sender` reacted to `target` (empty `emoji`: reaction removed).
-    Reaction { chat: String, target: String, sender: String, emoji: String },
-    Sent { chat: String, local_id: String, id: String },
-    SendFailed { chat: String, local_id: String, error: String },
+    Reaction { chat: AppJid, target: MessageId, sender: Reactor, emoji: String },
+    Sent { chat: AppJid, local_id: MessageId, id: MessageId },
+    SendFailed { chat: AppJid, local_id: MessageId, error: String },
 }
 
 #[derive(Debug)]
 pub enum WaCommand {
-    Send { chat: String, local_id: String, text: String, quote: Option<QuoteTarget> },
+    Send { chat: AppJid, local_id: MessageId, text: String, quote: Option<QuoteTarget> },
     /// Send a GIF or sticker we already have (from any chat).
-    SendSaved { chat: String, local_id: String, media: Media },
+    SendSaved { chat: AppJid, local_id: MessageId, media: Media },
     /// Delete a message only on our devices (synced to the phone).
-    DeleteForMe { chat: String, id: String, from_me: bool, sender_jid: Option<String>, timestamp: i64 },
+    DeleteForMe { chat: AppJid, id: MessageId, from_me: bool, sender_jid: Option<AppJid>, timestamp: i64 },
     /// Delete one of our messages for everyone.
-    DeleteForEveryone { chat: String, id: String },
+    DeleteForEveryone { chat: AppJid, id: MessageId },
     /// Upload a file and send it as a photo, video or document.
     SendMedia {
-        chat: String,
-        local_id: String,
+        chat: AppJid,
+        local_id: MessageId,
         path: PathBuf,
         caption: Option<String>,
         quote: Option<QuoteTarget>,
     },
     /// Is this phone number (digits only, with country code) on WhatsApp?
     CheckNumber(String),
-    CreateGroup { subject: String, members: Vec<String> },
-    GroupInfo(String),
-    Group { jid: String, action: GroupAction },
+    CreateGroup { subject: String, members: Vec<AppJid> },
+    GroupInfo(AppJid),
+    Group { jid: AppJid, action: GroupAction },
     /// React to a message (empty `emoji` removes our reaction).
-    React { chat: String, target: QuoteTarget, emoji: String },
-    MarkRead { chat: String, messages: Vec<(String, Option<String>)> },
+    React { chat: AppJid, target: QuoteTarget, emoji: String },
+    MarkRead { chat: AppJid, messages: Vec<(MessageId, Option<AppJid>)> },
     /// Fetch (or refresh) profile pictures for these chats.
-    FetchAvatars(Vec<String>),
+    FetchAvatars(Vec<AppJid>),
     /// Unlink this computer from the WhatsApp account.
     Logout,
     /// Change our display name (what others see).
     SetPushName(String),
     /// Fetch and decrypt a media file into `dest`.
-    Download { chat: String, id: String, kind: MediaKind, source: MediaSource, dest: PathBuf },
+    Download { chat: AppJid, id: MessageId, kind: MediaKind, source: MediaSource, dest: PathBuf },
     /// Tell the chat we're composing (`true`) or paused (`false`).
-    SetTyping { chat: String, typing: bool },
+    SetTyping { chat: AppJid, typing: bool },
 }
 
 #[derive(Clone, Debug)]
 pub enum GroupAction {
     Rename(String),
     Describe(String),
-    Add(Vec<String>),
-    Remove(String),
-    Promote(String),
-    Demote(String),
+    Add(Vec<AppJid>),
+    Remove(AppJid),
+    Promote(AppJid),
+    Demote(AppJid),
     InviteLink,
     Leave,
 }
@@ -136,15 +137,15 @@ pub enum GroupAction {
 #[derive(Clone, Debug)]
 pub struct GroupMember {
     /// The member's JID as the group lists it (often a private id).
-    pub jid: String,
-    pub phone: Option<String>,
+    pub jid: AppJid,
+    pub phone: Option<AppJid>,
     pub admin: bool,
     pub creator: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct GroupInfo {
-    pub jid: String,
+    pub jid: AppJid,
     pub subject: String,
     pub description: Option<String>,
     pub members: Vec<GroupMember>,
@@ -158,10 +159,10 @@ pub struct GroupInfo {
 /// Identifies a message for replying or reacting to it.
 #[derive(Clone, Debug)]
 pub struct QuoteTarget {
-    pub id: String,
+    pub id: MessageId,
     pub from_me: bool,
     /// The author in group chats (`None` for our own messages).
-    pub sender_jid: Option<String>,
+    pub sender_jid: Option<AppJid>,
     pub text: String,
 }
 
@@ -292,7 +293,7 @@ async fn run_session(events: Sender<WaEvent>, commands: Receiver<WaCommand>) -> 
 async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<WaEvent>) {
     match command {
         WaCommand::Send { chat, local_id, text, quote } => {
-            let result = match chat.parse::<Jid>() {
+            let result = match chat.as_str().parse::<Jid>() {
                 Ok(jid) => {
                     let message = match &quote {
                         Some(q) => wa::Message::text_with_context(text, quote_context(client, &jid, q)),
@@ -303,7 +304,7 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
                 Err(e) => Err(format!("invalid chat id: {e}")),
             };
             let event = match result {
-                Ok(sent) => WaEvent::Sent { chat, local_id, id: sent.message_id },
+                Ok(sent) => WaEvent::Sent { chat, local_id, id: MessageId::new(sent.message_id) },
                 Err(error) => WaEvent::SendFailed { chat, local_id, error },
             };
             let _ = events.send(event).await;
@@ -329,7 +330,7 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
                 Ok(results) => results
                     .into_iter()
                     .find(|r| r.is_registered)
-                    .map(|r| r.pn_jid.unwrap_or(r.jid).to_non_ad_string()),
+                    .map(|r| AppJid::new(r.pn_jid.unwrap_or(r.jid).to_non_ad_string())),
                 Err(e) => {
                     notice(events, format!("Couldn't check that number: {e}")).await;
                     return;
@@ -341,13 +342,13 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
             use whatsapp_rust::wacore::iq::groups::{GroupCreateOptions, GroupParticipantOptions};
             let participants = members
                 .iter()
-                .filter_map(|m| m.parse::<Jid>().ok())
+                .filter_map(|m| m.as_str().parse::<Jid>().ok())
                 .map(GroupParticipantOptions::new)
                 .collect();
             let options = GroupCreateOptions::builder().subject(subject.clone()).participants(participants).build();
             match client.groups().create_group(options).await {
                 Ok(created) => {
-                    let jid = created.metadata.id.to_non_ad_string();
+                    let jid = AppJid::new(created.metadata.id.to_non_ad_string());
                     let _ = events.send(WaEvent::GroupCreated { jid, subject }).await;
                 }
                 Err(e) => notice(events, format!("Couldn't create the group: {e}")).await,
@@ -361,9 +362,9 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
             }
         }
         WaCommand::Group { jid, action } => {
-            let Ok(group) = jid.parse::<Jid>() else { return };
+            let Ok(group) = jid.as_str().parse::<Jid>() else { return };
             let groups = client.groups();
-            let parse = |m: &str| m.parse::<Jid>().map_err(|e| anyhow::anyhow!("{e}"));
+            let parse = |m: &AppJid| m.as_str().parse::<Jid>().map_err(|e| anyhow::anyhow!("{e}"));
             let result: anyhow::Result<Option<String>> = async {
                 Ok(match &action {
                     GroupAction::Rename(subject) => {
@@ -379,7 +380,7 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
                         None
                     }
                     GroupAction::Add(members) => {
-                        let jids = members.iter().map(|m| parse(m)).collect::<anyhow::Result<Vec<_>>>()?;
+                        let jids = members.iter().map(parse).collect::<anyhow::Result<Vec<_>>>()?;
                         let results = groups.add_participants(group.clone(), &jids).await?;
                         let failed = results.iter().filter(|r| r.error.is_some()).count();
                         (failed > 0).then(|| format!("{failed} couldn't be added (they may need an invite link)"))
@@ -431,20 +432,20 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
             let _ = events.send(event).await;
         }
         WaCommand::DeleteForMe { chat, id, from_me, sender_jid, timestamp } => {
-            let Ok(jid) = chat.parse::<Jid>() else { return };
-            let participant = sender_jid.and_then(|s| s.parse::<Jid>().ok());
+            let Ok(jid) = chat.as_str().parse::<Jid>() else { return };
+            let participant = sender_jid.and_then(|s| s.as_str().parse::<Jid>().ok());
             if let Err(e) = client
                 .chat_actions()
-                .delete_message_for_me(&jid, participant.as_ref(), &id, from_me, true, Some(timestamp))
+                .delete_message_for_me(&jid, participant.as_ref(), id.as_str(), from_me, true, Some(timestamp))
                 .await
             {
                 notice(events, format!("Deleted here, but couldn't sync to your phone: {e}")).await;
             }
         }
         WaCommand::DeleteForEveryone { chat, id } => {
-            let Ok(jid) = chat.parse::<Jid>() else { return };
+            let Ok(jid) = chat.as_str().parse::<Jid>() else { return };
             match client
-                .revoke_message(jid, id.clone(), whatsapp_rust::send::RevokeType::Sender)
+                .revoke_message(jid, id.as_str().to_string(), whatsapp_rust::send::RevokeType::Sender)
                 .await
             {
                 Ok(()) => {
@@ -454,12 +455,12 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
             }
         }
         WaCommand::React { chat, target, emoji } => {
-            let Ok(jid) = chat.parse::<Jid>() else { return };
+            let Ok(jid) = chat.as_str().parse::<Jid>() else { return };
             let key = message_key(client, &jid, &target);
             match client.send_reaction(jid, key, &emoji).await {
                 Ok(_) => {
                     let _ = events
-                        .send(WaEvent::Reaction { chat, target: target.id, sender: ME.into(), emoji })
+                        .send(WaEvent::Reaction { chat, target: target.id, sender: Reactor::Me, emoji })
                         .await;
                 }
                 Err(e) => eprintln!("wpui: reaction failed: {e}"),
@@ -487,23 +488,23 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
             }
         }
         WaCommand::SetTyping { chat, typing } => {
-            let Ok(jid) = chat.parse::<Jid>() else { return };
+            let Ok(jid) = chat.as_str().parse::<Jid>() else { return };
             let state = if typing { ChatStateType::Composing } else { ChatStateType::Paused };
             let _ = client.chatstate().send(&jid, state).await;
         }
         WaCommand::MarkRead { chat, messages } => {
-            let Ok(chat_jid) = chat.parse::<Jid>() else { return };
+            let Ok(chat_jid) = chat.as_str().parse::<Jid>() else { return };
             // Group receipts are per sender; DMs go in one batch.
-            let mut by_sender: Vec<(Option<Jid>, Vec<String>)> = Vec::new();
+            let mut by_sender: Vec<(Option<Jid>, Vec<MessageId>)> = Vec::new();
             for (id, sender) in messages {
-                let sender = sender.and_then(|s| s.parse::<Jid>().ok());
+                let sender = sender.and_then(|s| s.as_str().parse::<Jid>().ok());
                 match by_sender.iter_mut().find(|(s, _)| *s == sender) {
                     Some((_, ids)) => ids.push(id),
                     None => by_sender.push((sender, vec![id])),
                 }
             }
             for (sender, ids) in by_sender {
-                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                let ids: Vec<&str> = ids.iter().map(MessageId::as_str).collect();
                 if let Err(e) = client.mark_as_read(&chat_jid, sender.as_ref(), &ids).await {
                     eprintln!("wpui: mark as read failed: {e}");
                 }
@@ -518,7 +519,11 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
         Event::PairSuccess(_) => Some(WaEvent::Paired),
         Event::Connected(_) => {
             spawn_group_names(Arc::clone(client), events.clone());
-            let me = [client.pn(), client.lid()].into_iter().flatten().map(|j| j.to_non_ad_string()).collect();
+            let me = [client.pn(), client.lid()]
+                .into_iter()
+                .flatten()
+                .map(|j| AppJid::new(j.to_non_ad_string()))
+                .collect();
             let _ = events.send(WaEvent::Me(me)).await;
             spawn_profile(Arc::clone(client), events.clone());
             Some(WaEvent::Connected)
@@ -546,12 +551,12 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
             match r.r#type {
                 ReceiptType::Delivered => Some(WaEvent::Receipt {
                     chat,
-                    ids: r.message_ids.clone(),
+                    ids: r.message_ids.iter().cloned().map(MessageId::new).collect(),
                     delivery: Delivery::Delivered,
                 }),
                 ReceiptType::Read | ReceiptType::Played => Some(WaEvent::Receipt {
                     chat,
-                    ids: r.message_ids.clone(),
+                    ids: r.message_ids.iter().cloned().map(MessageId::new).collect(),
                     delivery: Delivery::Read,
                 }),
                 ReceiptType::ReadSelf | ReceiptType::PlayedSelf => {
@@ -594,12 +599,12 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
         }
         Event::DeleteMessageForMeUpdate(d) => Some(WaEvent::Removed {
             chat: chat_key(client, &d.chat_jid).await,
-            id: d.message_id.clone(),
+            id: MessageId::new(d.message_id.clone()),
         }),
         Event::ClearChatUpdate(c) => Some(WaEvent::ChatCleared { chat: chat_key(client, &c.jid).await, deleted: false }),
         Event::DeleteChatUpdate(c) => Some(WaEvent::ChatCleared { chat: chat_key(client, &c.jid).await, deleted: true }),
         Event::PushNameUpdate(p) => {
-            let names = vec![(p.jid.to_non_ad_string(), p.new_push_name.clone())];
+            let names = vec![(AppJid::new(p.jid.to_non_ad_string()), p.new_push_name.clone())];
             debug_names("push-update", &names);
             Some(WaEvent::Names(NameKind::Push, names))
         }
@@ -610,7 +615,7 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
                     let aliases = history
                         .phone_number_to_lid_mappings
                         .iter()
-                        .filter_map(|m| Some((m.lid_jid.clone()?, m.pn_jid.clone()?)))
+                        .filter_map(|m| Some((AppJid::new(m.lid_jid.clone()?), AppJid::new(m.pn_jid.clone()?))))
                         .collect::<Vec<_>>();
                     if !aliases.is_empty() {
                         let _ = events.send(WaEvent::Aliases(aliases)).await;
@@ -625,7 +630,7 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
                     let usernames = history
                         .accounts
                         .iter()
-                        .filter_map(|a| Some((a.lid.clone()?, a.username.clone()?)))
+                        .filter_map(|a| Some((AppJid::new(a.lid.clone()?), a.username.clone()?)))
                         .filter(|(_, u)| !u.is_empty())
                         .collect::<Vec<_>>();
                     debug_names("account-username", &usernames);
@@ -653,8 +658,8 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
 /// Downloads a chat's preview-size profile picture into the avatar cache.
 /// The file name includes WhatsApp's picture id, so a changed picture gets a
 /// new path (GPUI caches images by path).
-async fn fetch_avatar(client: &Client, chat: &str) -> Option<PathBuf> {
-    let jid = chat.parse::<Jid>().ok()?;
+async fn fetch_avatar(client: &Client, chat: &AppJid) -> Option<PathBuf> {
+    let jid = chat.as_str().parse::<Jid>().ok()?;
     let picture = match client.contacts().get_profile_picture(&jid, true).await {
         Ok(Some(picture)) => picture,
         Ok(None) => return None,
@@ -664,6 +669,7 @@ async fn fetch_avatar(client: &Client, chat: &str) -> Option<PathBuf> {
         }
     };
     let stem: String = chat
+        .as_str()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
@@ -702,21 +708,23 @@ async fn fetch_avatar(client: &Client, chat: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// A JID and a value for it: a name, or another JID for the same person.
-type JidPair = (String, String);
+/// (who, their name) pairs.
+type NamePairs = Vec<(AppJid, String)>;
+/// (private id, phone-number JID) pairs for the same person.
+type AliasPairs = Vec<(AppJid, AppJid)>;
 
 /// Address-book entries the phone sends with the history (when asked):
 /// saved names, plus each contact's private id ↔ number pairing.
-fn inline_contacts(history: &wa::HistorySync) -> (Vec<JidPair>, Vec<JidPair>) {
+fn inline_contacts(history: &wa::HistorySync) -> (NamePairs, AliasPairs) {
     let mut names = Vec::new();
     let mut aliases = Vec::new();
     for c in &history.inline_contacts {
         if let (Some(lid), Some(pn)) = (&c.lid_jid, &c.pn_jid) {
-            aliases.push((lid.clone(), pn.clone()));
+            aliases.push((AppJid::new(lid.clone()), AppJid::new(pn.clone())));
         }
         let name = c.full_name.clone().or_else(|| c.first_name.clone()).filter(|n| !n.is_empty());
         if let (Some(who), Some(name)) = (c.pn_jid.clone().or_else(|| c.lid_jid.clone()), name) {
-            names.push((who, name));
+            names.push((AppJid::new(who), name));
         }
     }
     debug_names("inline-contact", &names);
@@ -725,7 +733,7 @@ fn inline_contacts(history: &wa::HistorySync) -> (Vec<JidPair>, Vec<JidPair>) {
 
 /// With `WPUI_DEBUG_NAMES=1`, records where each name came from in
 /// `names-debug.tsv` next to the chat store, to trace missing names.
-fn debug_names(source: &str, names: &[(String, String)]) {
+fn debug_names(source: &str, names: &[(AppJid, String)]) {
     use std::io::Write;
     if std::env::var_os("WPUI_DEBUG_NAMES").is_none() || names.is_empty() {
         return;
@@ -742,7 +750,7 @@ fn debug_names(source: &str, names: &[(String, String)]) {
 fn spawn_profile(client: Arc<Client>, events: Sender<WaEvent>) {
     tokio::spawn(async move {
         let avatar = match client.pn() {
-            Some(pn) => fetch_avatar(&client, &pn.to_non_ad_string()).await,
+            Some(pn) => fetch_avatar(&client, &AppJid::new(pn.to_non_ad_string())).await,
             None => None,
         };
         let _ = events.send(WaEvent::Profile { name: client.push_name(), avatar }).await;
@@ -761,7 +769,7 @@ fn spawn_group_names(client: Arc<Client>, events: Sender<WaEvent>) {
                     .filter_map(|p| {
                         let lid = p.lid.as_ref().or(p.jid.is_lid().then_some(&p.jid))?;
                         let pn = p.phone_number.as_ref().or(p.jid.is_pn().then_some(&p.jid))?;
-                        Some((lid.to_non_ad_string(), pn.to_non_ad_string()))
+                        Some((AppJid::new(lid.to_non_ad_string()), AppJid::new(pn.to_non_ad_string())))
                     })
                     .collect::<Vec<_>>();
                 let _ = events.send(WaEvent::Aliases(aliases)).await;
@@ -779,7 +787,7 @@ fn spawn_group_names(client: Arc<Client>, events: Sender<WaEvent>) {
                             .map(|n| n.to_string())
                             .filter(|n| !n.trim().is_empty())?;
                         let who = p.phone_number.as_ref().unwrap_or(&p.jid);
-                        Some((who.to_non_ad_string(), name))
+                        Some((AppJid::new(who.to_non_ad_string()), name))
                     })
                     .collect::<Vec<_>>();
                 debug_names("group-member", &member_names);
@@ -789,7 +797,7 @@ fn spawn_group_names(client: Arc<Client>, events: Sender<WaEvent>) {
                 let names = groups
                     .into_values()
                     .filter(|g| !g.subject.is_empty())
-                    .map(|g| (g.id.to_non_ad_string(), g.subject))
+                    .map(|g| (AppJid::new(g.id.to_non_ad_string()), g.subject))
                     .collect::<Vec<_>>();
                 let _ = events.send(WaEvent::Names(NameKind::Saved, names)).await;
             }
@@ -806,27 +814,27 @@ fn wanted_chat(jid: &Jid) -> bool {
 /// One id per conversation. WhatsApp may address the same person by phone
 /// number or by LID (a privacy id); map LIDs back to the phone number when the
 /// client knows the mapping so a person doesn't show up as two chats.
-async fn chat_key(client: &Client, jid: &Jid) -> String {
+async fn chat_key(client: &Client, jid: &Jid) -> AppJid {
     let jid = jid.to_non_ad();
     if jid.is_lid()
         && let Ok(Some(entry)) = client.get_lid_pn_entry(&jid).await
     {
-        return format!("{}@s.whatsapp.net", entry.phone_number);
+        return AppJid::new(format!("{}@s.whatsapp.net", entry.phone_number));
     }
-    jid.to_string()
+    AppJid::new(jid.to_string())
 }
 
-async fn chat_key_str(client: &Client, jid: &str) -> String {
+async fn chat_key_str(client: &Client, jid: &str) -> AppJid {
     match jid.parse::<Jid>() {
         Ok(jid) => chat_key(client, &jid).await,
-        Err(_) => jid.to_string(),
+        Err(_) => AppJid::new(jid),
     }
 }
 
 /// Turns a message into display text plus media details, or `None` for
 /// things that aren't chat content (reactions, protocol messages, edits…).
 /// Embedded thumbnails are written to disk here so the UI can show them.
-fn extract(message: &wa::Message, chat: &str, id: &str) -> Option<(String, Option<Media>)> {
+fn extract(message: &wa::Message, chat: &AppJid, id: &MessageId) -> Option<(String, Option<Media>)> {
     let m = message.get_base_message();
     if let Some(text) = m.text_content().filter(|t| !t.is_empty()) {
         return Some((text.to_string(), None));
@@ -848,7 +856,7 @@ fn extract(message: &wa::Message, chat: &str, id: &str) -> Option<(String, Optio
         unavailable: false,
     };
     let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
-    let thumb = |bytes: &Option<Vec<u8>>| bytes.as_deref().and_then(|b| save_thumbnail(chat, id, b));
+    let thumb = |bytes: &Option<Vec<u8>>| bytes.as_deref().and_then(|b| save_thumbnail(chat, id.as_str(), b));
 
     let media = if let Some(img) = m.image_message.as_option() {
         Media {
@@ -941,26 +949,33 @@ async fn notice(events: &Sender<WaEvent>, text: String) {
     let _ = events.send(WaEvent::Notice(text)).await;
 }
 
-async fn group_info(client: &Client, jid: &str) -> Option<GroupInfo> {
-    let group = jid.parse::<Jid>().ok()?;
+async fn group_info(client: &Client, jid: &AppJid) -> Option<GroupInfo> {
+    let group = jid.as_str().parse::<Jid>().ok()?;
     let meta = client.groups().get_metadata(&group).await.ok()?;
-    let me: Vec<String> = [client.pn(), client.lid()].into_iter().flatten().map(|j| j.to_non_ad_string()).collect();
-    let creator = meta.creator.as_ref().map(|c| c.to_non_ad_string());
+    let me: Vec<AppJid> = [client.pn(), client.lid()]
+        .into_iter()
+        .flatten()
+        .map(|j| AppJid::new(j.to_non_ad_string()))
+        .collect();
+    let creator = meta.creator.as_ref().map(|c| AppJid::new(c.to_non_ad_string()));
     let members: Vec<GroupMember> = meta
         .participants
         .iter()
-        .map(|p| GroupMember {
-            jid: p.jid.to_non_ad_string(),
-            phone: p.phone_number.as_ref().map(|j| j.to_non_ad_string()),
-            admin: p.is_admin(),
-            creator: creator.as_deref() == Some(&p.jid.to_non_ad_string()) || p.is_super_admin(),
+        .map(|p| {
+            let member_jid = AppJid::new(p.jid.to_non_ad_string());
+            GroupMember {
+                creator: creator.as_ref() == Some(&member_jid) || p.is_super_admin(),
+                jid: member_jid,
+                phone: p.phone_number.as_ref().map(|j| AppJid::new(j.to_non_ad_string())),
+                admin: p.is_admin(),
+            }
         })
         .collect();
     let me_admin = members
         .iter()
         .any(|m| m.admin && (me.contains(&m.jid) || m.phone.as_ref().is_some_and(|p| me.contains(p))));
     Some(GroupInfo {
-        jid: jid.to_string(),
+        jid: jid.clone(),
         subject: meta.subject,
         description: meta.description,
         members,
@@ -1025,15 +1040,15 @@ fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String
 
 async fn send_media(
     client: &Client,
-    chat: &str,
+    chat: &AppJid,
     path: &std::path::Path,
     caption: Option<String>,
     quote: Option<&QuoteTarget>,
-) -> Result<String, String> {
+) -> Result<MessageId, String> {
     use whatsapp_rust::upload::UploadOptions;
     use whatsapp_rust::wacore::download::MediaType;
 
-    let jid = chat.parse::<Jid>().map_err(|e| format!("invalid chat id: {e}"))?;
+    let jid = chat.as_str().parse::<Jid>().map_err(|e| format!("invalid chat id: {e}"))?;
     let path = path.to_path_buf();
     let p = tokio::task::spawn_blocking(move || prepare(&path))
         .await
@@ -1110,12 +1125,12 @@ async fn send_media(
     client
         .send_message(jid, message)
         .await
-        .map(|sent| sent.message_id)
+        .map(|sent| MessageId::new(sent.message_id))
         .map_err(|e| e.to_string())
 }
 
 /// The preview the sender's app attached to a shared link, if any.
-fn link_preview(message: &wa::Message, chat: &str, id: &str) -> Option<LinkPreview> {
+fn link_preview(message: &wa::Message, chat: &AppJid, id: &MessageId) -> Option<LinkPreview> {
     let ext = message.get_base_message().extended_text_message.as_option()?;
     let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
     let title = nonempty(&ext.title);
@@ -1134,11 +1149,11 @@ fn link_preview(message: &wa::Message, chat: &str, id: &str) -> Option<LinkPrevi
 /// Sends a GIF or sticker from the library: re-uploads our copy when we have
 /// one, otherwise forwards it by its existing CDN reference (like WhatsApp's
 /// forward, no upload).
-async fn send_saved(client: &Client, chat: &str, media: Media) -> Result<String, String> {
+async fn send_saved(client: &Client, chat: &AppJid, media: Media) -> Result<MessageId, String> {
     use whatsapp_rust::upload::UploadOptions;
     use whatsapp_rust::wacore::download::MediaType;
 
-    let jid = chat.parse::<Jid>().map_err(|e| format!("invalid chat id: {e}"))?;
+    let jid = chat.as_str().parse::<Jid>().map_err(|e| format!("invalid chat id: {e}"))?;
     let is_sticker = media.kind == MediaKind::Sticker;
     let mut file = media.file.clone().filter(|f| f.exists());
     // Never forward a bare CDN reference: if it has expired, the recipient
@@ -1147,7 +1162,7 @@ async fn send_saved(client: &Client, chat: &str, media: Media) -> Result<String,
         let source = media.source.clone().ok_or("This one is no longer available")?;
         let ext = if is_sticker { "webp" } else { "mp4" };
         let hash: String = source.file_sha256.iter().take(12).map(|b| format!("{b:02x}")).collect();
-        let dest = data::media_dir("files", "saved").join(format!("{hash}.{ext}"));
+        let dest = data::saved_media_dir().join(format!("{hash}.{ext}"));
         file = Some(
             download(client, media.kind, source, dest)
                 .await
@@ -1219,7 +1234,11 @@ async fn send_saved(client: &Client, chat: &str, media: Media) -> Result<String,
             ..Default::default()
         }
     };
-    client.send_message(jid, message).await.map(|s| s.message_id).map_err(|e| e.to_string())
+    client
+        .send_message(jid, message)
+        .await
+        .map(|s| MessageId::new(s.message_id))
+        .map_err(|e| e.to_string())
 }
 
 /// Reply metadata of a message: which message it quotes, by whom, and a
@@ -1235,13 +1254,13 @@ fn quote_of(message: &wa::Message) -> Option<Quote> {
         .or_else(|| m.audio_message.as_option().and_then(|x| x.context_info.as_option()))
         .or_else(|| m.document_message.as_option().and_then(|x| x.context_info.as_option()))
         .or_else(|| m.sticker_message.as_option().and_then(|x| x.context_info.as_option()))?;
-    let id = context.stanza_id.clone().filter(|id| !id.is_empty())?;
+    let id = MessageId::new(context.stanza_id.clone().filter(|id| !id.is_empty())?);
     let text = context
         .quoted_message
         .as_option()
         .map(quoted_label)
         .unwrap_or_else(|| "Message".into());
-    Some(Quote { id, sender_jid: context.participant.clone(), text })
+    Some(Quote { id, sender_jid: context.participant.clone().map(AppJid::new), text })
 }
 
 fn quoted_label(message: &wa::Message) -> String {
@@ -1276,9 +1295,13 @@ fn own_jid(client: &Client, chat: &Jid) -> Option<String> {
 }
 
 fn quote_context(client: &Client, chat: &Jid, q: &QuoteTarget) -> wa::ContextInfo {
-    let participant = if q.from_me { own_jid(client, chat) } else { q.sender_jid.clone().or_else(|| Some(chat.to_string())) };
+    let participant = if q.from_me {
+        own_jid(client, chat)
+    } else {
+        q.sender_jid.as_ref().map(|j| j.as_str().to_string()).or_else(|| Some(chat.to_string()))
+    };
     wa::ContextInfo {
-        stanza_id: Some(q.id.clone()),
+        stanza_id: Some(q.id.as_str().to_string()),
         participant,
         quoted_message: MessageField::some(wa::Message::text(q.text.clone())),
         ..Default::default()
@@ -1287,12 +1310,16 @@ fn quote_context(client: &Client, chat: &Jid, q: &QuoteTarget) -> wa::ContextInf
 
 fn message_key(client: &Client, chat: &Jid, target: &QuoteTarget) -> wa::MessageKey {
     let participant = chat.is_group().then(|| {
-        if target.from_me { own_jid(client, chat) } else { target.sender_jid.clone() }
+        if target.from_me {
+            own_jid(client, chat)
+        } else {
+            target.sender_jid.as_ref().map(|j| j.as_str().to_string())
+        }
     });
     wa::MessageKey {
         remote_jid: Some(chat.to_string()),
         from_me: Some(target.from_me),
-        id: Some(target.id.clone()),
+        id: Some(target.id.as_str().to_string()),
         participant: participant.flatten(),
     }
 }
@@ -1301,7 +1328,7 @@ fn message_key(client: &Client, chat: &Jid, target: &QuoteTarget) -> wa::Message
 async fn live_protocol(client: &Client, info: &MessageInfo, message: &wa::Message) -> Option<WaEvent> {
     use wa::message::protocol_message::Type;
     let p = message.get_base_message().protocol_message.as_option()?;
-    let target = p.key.as_option()?.id.clone()?;
+    let target = MessageId::new(p.key.as_option()?.id.clone()?);
     let src = &info.source;
     if !wanted_chat(&src.chat) {
         return None;
@@ -1320,12 +1347,16 @@ async fn live_protocol(client: &Client, info: &MessageInfo, message: &wa::Messag
 /// A live reaction: someone (maybe us, from the phone) reacted to a message.
 async fn live_reaction(client: &Client, info: &MessageInfo, message: &wa::Message) -> Option<WaEvent> {
     let r = message.get_base_message().reaction_message.as_option()?;
-    let target = r.key.as_option()?.id.clone()?;
+    let target = MessageId::new(r.key.as_option()?.id.clone()?);
     let src = &info.source;
     if !wanted_chat(&src.chat) {
         return None;
     }
-    let sender = if src.is_from_me { ME.to_string() } else { src.sender.to_non_ad_string() };
+    let sender = if src.is_from_me {
+        Reactor::Me
+    } else {
+        Reactor::Member(AppJid::new(src.sender.to_non_ad_string()))
+    };
     Some(WaEvent::Reaction {
         chat: chat_key(client, &src.chat).await,
         target,
@@ -1350,11 +1381,12 @@ fn source(
     })
 }
 
-fn save_thumbnail(chat: &str, id: &str, bytes: &[u8]) -> Option<PathBuf> {
+/// Saves an embedded thumbnail as `media/thumbs/<chat>/<name>.jpg`.
+fn save_thumbnail(chat: &AppJid, name: &str, bytes: &[u8]) -> Option<PathBuf> {
     if bytes.is_empty() {
         return None;
     }
-    let path = data::media_dir("thumbs", chat).join(format!("{}.jpg", data::file_stem(id)));
+    let path = data::media_dir("thumbs", chat).join(format!("{}.jpg", data::safe_name(name)));
     if !path.exists() {
         std::fs::write(&path, bytes).ok()?;
     }
@@ -1408,35 +1440,36 @@ async fn convert_live(client: &Client, info: &MessageInfo, message: &wa::Message
         return None;
     }
     let chat = chat_key(client, &src.chat).await;
-    let (text, media) = extract(message, &chat, &info.id)?;
+    let id = MessageId::new(info.id.clone());
+    let (text, media) = extract(message, &chat, &id)?;
     // A sender known only by private id: find their number, either sent
     // alongside the message or from the client's own mapping table.
     let sender_alias = if src.is_group && src.sender.is_lid() {
         match src.sender_alt.as_ref().filter(|alt| alt.is_pn()) {
-            Some(pn) => Some(pn.to_non_ad_string()),
+            Some(pn) => Some(AppJid::new(pn.to_non_ad_string())),
             None => client
                 .get_lid_pn_entry(&src.sender.to_non_ad())
                 .await
                 .ok()
                 .flatten()
-                .map(|e| format!("{}@s.whatsapp.net", e.phone_number)),
+                .map(|e| AppJid::new(format!("{}@s.whatsapp.net", e.phone_number))),
         }
-        .map(|pn| (src.sender.to_non_ad_string(), pn))
+        .map(|pn| (AppJid::new(src.sender.to_non_ad_string()), pn))
     } else {
         None
     };
     let from_me = src.is_from_me;
     let push_name = (!from_me && !info.push_name.is_empty()).then(|| info.push_name.clone());
-    let link = link_preview(message, &chat, &info.id);
+    let link = link_preview(message, &chat, &id);
     Some(WaMessage {
         chat,
-        id: info.id.clone(),
+        id,
         from_me,
         text,
         timestamp: info.timestamp.timestamp(),
         delivery: if from_me { Delivery::Sent } else { Delivery::Read },
         sender_name: push_name,
-        sender_jid: src.is_group.then(|| src.sender.to_non_ad_string()),
+        sender_jid: src.is_group.then(|| AppJid::new(src.sender.to_non_ad_string())),
         sender_alias,
         media,
         quote: quote_of(message),
@@ -1449,7 +1482,7 @@ async fn convert_live(client: &Client, info: &MessageInfo, message: &wa::Message
 async fn convert_history(
     client: &Client,
     history: &wa::HistorySync,
-) -> (Vec<HistoryChat>, Vec<(String, String)>) {
+) -> (Vec<HistoryChat>, Vec<(AppJid, String)>) {
     use wa::web_message_info::Status;
 
     let mut chats = Vec::new();
@@ -1466,7 +1499,7 @@ async fn convert_history(
 
         let mut messages = Vec::new();
         let mut late_reactions = Vec::new();
-        let mut late_revokes: Vec<String> = Vec::new();
+        let mut late_revokes: Vec<MessageId> = Vec::new();
         for item in &conv.messages {
             let Some(info) = item.message.as_option() else { continue };
             let Some(key) = info.key.as_option() else { continue };
@@ -1478,13 +1511,13 @@ async fn convert_history(
                     let from_me = key.from_me.unwrap_or(false);
                     messages.push(WaMessage {
                         chat: chat.clone(),
-                        id,
+                        id: MessageId::new(id),
                         from_me,
                         text: String::new(),
                         timestamp: info.message_timestamp.unwrap_or(0) as i64,
                         delivery: Delivery::Read,
                         sender_name: None,
-                        sender_jid: if is_group && !from_me { key.participant.clone() } else { None },
+                        sender_jid: if is_group && !from_me { key.participant.clone().map(AppJid::new) } else { None },
                         sender_alias: None,
                         media: None,
                         quote: None,
@@ -1495,22 +1528,24 @@ async fn convert_history(
                 }
                 continue;
             };
-            let Some(id) = key.id.clone() else { continue };
+            let Some(id) = key.id.clone().map(MessageId::new) else { continue };
             if let Some(p) = message.get_base_message().protocol_message.as_option() {
                 use wa::message::protocol_message::Type;
                 if let (Some(Type::REVOKE), Some(target)) = (p.r#type, p.key.as_option().and_then(|k| k.id.clone())) {
-                    late_revokes.push(target);
+                    late_revokes.push(MessageId::new(target));
                 }
                 continue;
             }
             if let Some(r) = message.get_base_message().reaction_message.as_option() {
                 if let Some(target) = r.key.as_option().and_then(|k| k.id.clone()) {
                     let sender = if key.from_me == Some(true) {
-                        ME.to_string()
+                        Reactor::Me
                     } else {
-                        key.participant.clone().or_else(|| key.remote_jid.clone()).unwrap_or_default()
+                        Reactor::Member(AppJid::new(
+                            key.participant.clone().or_else(|| key.remote_jid.clone()).unwrap_or_default(),
+                        ))
                     };
-                    late_reactions.push((target, sender, r.text.clone().unwrap_or_default()));
+                    late_reactions.push((MessageId::new(target), sender, r.text.clone().unwrap_or_default()));
                 }
                 continue;
             }
@@ -1522,9 +1557,9 @@ async fn convert_history(
                     let emoji = r.text.clone().filter(|t| !t.is_empty())?;
                     let k = r.key.as_option()?;
                     let sender = if k.from_me == Some(true) {
-                        ME.to_string()
+                        Reactor::Me
                     } else {
-                        k.participant.clone().or_else(|| k.remote_jid.clone())?
+                        Reactor::Member(AppJid::new(k.participant.clone().or_else(|| k.remote_jid.clone())?))
                     };
                     Some(Reaction { sender, emoji })
                 })
@@ -1540,7 +1575,7 @@ async fn convert_history(
                 }
             };
             let sender_jid = if is_group && !from_me {
-                key.participant.clone().or_else(|| info.participant.clone())
+                key.participant.clone().or_else(|| info.participant.clone()).map(AppJid::new)
             } else {
                 None
             };
@@ -1598,7 +1633,7 @@ async fn convert_history(
         {
             // Keep the raw id: the store maps private ids to numbers itself,
             // including mappings that arrive later than this name.
-            push_names.push((id.clone(), name.clone()));
+            push_names.push((AppJid::new(id.clone()), name.clone()));
         }
     }
     debug_names("pushname", &push_names);
@@ -1616,7 +1651,7 @@ mod tests {
 
     fn extract_ok(message: &wa::Message) -> (String, Option<Media>) {
         // No thumbnails: extract must not touch the real media dir.
-        extract(message, "test-chat@s.whatsapp.net", "mid").expect("extract")
+        extract(message, &AppJid::new("test-chat@s.whatsapp.net"), &MessageId::new("mid")).expect("extract")
     }
 
     #[test]
@@ -1774,7 +1809,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(extract(&proto, "c", "id").is_none());
+        assert!(extract(&proto, &AppJid::new("c"), &MessageId::new("id")).is_none());
 
         let reaction = wa::Message {
             reaction_message: MessageField::some(wa::message::ReactionMessage {
@@ -1787,7 +1822,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(extract(&reaction, "c", "id").is_none());
+        assert!(extract(&reaction, &AppJid::new("c"), &MessageId::new("id")).is_none());
     }
 
     #[test]
@@ -1837,8 +1872,8 @@ mod tests {
             ..Default::default()
         };
         let q = quote_of(&msg).unwrap();
-        assert_eq!(q.id, "orig");
-        assert_eq!(q.sender_jid.as_deref(), Some("1@s.whatsapp.net"));
+        assert_eq!(q.id, MessageId::new("orig"));
+        assert_eq!(q.sender_jid, Some(AppJid::new("1@s.whatsapp.net")));
         assert_eq!(q.text, "earlier");
     }
 }

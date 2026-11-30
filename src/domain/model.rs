@@ -7,12 +7,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use super::ids::{Jid, MessageId, Reactor};
+
 /// A message as the UI sees it.
 #[derive(Clone, Debug)]
 pub struct WaMessage {
     /// Canonical chat id (phone-number JID for people, `@g.us` for groups).
-    pub chat: String,
-    pub id: String,
+    pub chat: Jid,
+    pub id: MessageId,
     pub from_me: bool,
     pub text: String,
     /// Unix seconds.
@@ -21,9 +23,9 @@ pub struct WaMessage {
     /// Sender's push name (their own display name), when they're not us.
     pub sender_name: Option<String>,
     /// Sender JID in groups; needed to send read receipts there.
-    pub sender_jid: Option<String>,
+    pub sender_jid: Option<Jid>,
     /// (private id, phone-number JID) for the sender, when learnt.
-    pub sender_alias: Option<(String, String)>,
+    pub sender_alias: Option<(Jid, Jid)>,
     pub media: Option<Media>,
     pub quote: Option<Quote>,
     pub reactions: Vec<Reaction>,
@@ -34,7 +36,7 @@ pub struct WaMessage {
 
 #[derive(Clone, Debug)]
 pub struct HistoryChat {
-    pub chat: String,
+    pub chat: Jid,
     pub name: Option<String>,
     pub unread: usize,
     pub messages: Vec<WaMessage>,
@@ -120,7 +122,7 @@ pub struct Media {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
-    pub id: String,
+    pub id: MessageId,
     pub text: String,
     pub timestamp: i64,
     pub from_me: bool,
@@ -128,7 +130,7 @@ pub struct Message {
     #[serde(default)]
     pub sender_name: Option<String>,
     #[serde(default)]
-    pub sender_jid: Option<String>,
+    pub sender_jid: Option<Jid>,
     #[serde(default)]
     pub media: Option<Media>,
     /// The message this one replies to.
@@ -159,21 +161,17 @@ pub struct LinkPreview {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Quote {
-    pub id: String,
+    pub id: MessageId,
     /// Who wrote the quoted message (`None`: we did).
-    pub sender_jid: Option<String>,
+    pub sender_jid: Option<Jid>,
     pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reaction {
-    /// `"me"` for our own reaction, otherwise the reactor's JID.
-    pub sender: String,
+    pub sender: Reactor,
     pub emoji: String,
 }
-
-/// Our own entry in reaction lists.
-pub const ME: &str = "me";
 
 impl From<WaMessage> for Message {
     fn from(m: WaMessage) -> Self {
@@ -197,7 +195,7 @@ impl From<WaMessage> for Message {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Chat {
-    pub jid: String,
+    pub jid: Jid,
     /// Saved contact name or group subject.
     #[serde(default)]
     pub name: Option<String>,
@@ -220,12 +218,12 @@ pub struct Chat {
 /// Someone composing (or recording a voice note) in a chat.
 #[derive(Clone, Debug)]
 pub struct TypingWho {
-    pub jid: String,
+    pub jid: Jid,
     pub recording: bool,
 }
 
 impl Chat {
-    pub(crate) fn new(jid: String) -> Self {
+    pub(crate) fn new(jid: Jid) -> Self {
         Self {
             jid,
             name: None,
@@ -239,7 +237,7 @@ impl Chat {
     }
 
     /// Adds or clears `sender`'s composing state.
-    pub fn set_typing(&mut self, sender: String, typing: bool, recording: bool) {
+    pub fn set_typing(&mut self, sender: Jid, typing: bool, recording: bool) {
         self.typing.retain(|t| t.jid != sender);
         if typing {
             self.typing.push(TypingWho { jid: sender, recording });
@@ -247,16 +245,15 @@ impl Chat {
     }
 
     pub fn is_group(&self) -> bool {
-        self.jid.ends_with("@g.us")
+        self.jid.is_group()
     }
 
     pub fn display_name(&self) -> String {
         if let Some(name) = self.name.as_ref().or(self.push_name.as_ref()) {
             return name.clone();
         }
-        let user = self.jid.split('@').next().unwrap_or(&self.jid);
-        if self.jid.ends_with("@s.whatsapp.net") {
-            format!("+{user}")
+        if let Some(phone) = self.jid.phone() {
+            phone
         } else if self.is_group() {
             "Group".into()
         } else {
@@ -306,7 +303,7 @@ impl Chat {
     }
 
     /// Incoming messages that still need a read receipt: the last `unread` ones.
-    pub fn unread_receipts(&self) -> Vec<(String, Option<String>)> {
+    pub fn unread_receipts(&self) -> Vec<(MessageId, Option<Jid>)> {
         self.messages
             .iter()
             .rev()

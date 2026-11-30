@@ -1,6 +1,7 @@
 //! Side panels: starting chats, creating groups, and the group info panel.
 
 use super::*;
+use crate::domain::model::Jid;
 use crate::wa::{GroupAction, GroupInfo};
 use gpui_kit::component::input::Escape;
 
@@ -11,14 +12,14 @@ pub(super) enum SidebarMode {
     /// Pick someone to message.
     NewChat,
     /// Pick members for a new group; `naming` once they're chosen.
-    NewGroup { members: Vec<String>, naming: bool },
+    NewGroup { members: Vec<Jid>, naming: bool },
     /// Pick people to add to an existing group.
-    AddMembers { group: String, members: Vec<String> },
+    AddMembers { group: Jid, members: Vec<Jid> },
 }
 
 /// The group info panel on the right.
 pub(super) struct GroupPanel {
-    pub jid: String,
+    pub jid: Jid,
     pub info: Option<GroupInfo>,
     pub editing: Option<EditField>,
     pub confirm_leave: bool,
@@ -52,19 +53,19 @@ impl Wpui {
         cx.notify();
     }
 
-    fn toggle_member(&mut self, jid: &str, cx: &mut Context<Self>) {
+    fn toggle_member(&mut self, jid: &Jid, cx: &mut Context<Self>) {
         if let SidebarMode::NewGroup { members, .. } | SidebarMode::AddMembers { members, .. } = &mut self.sidebar_mode {
             if let Some(pos) = members.iter().position(|m| m == jid) {
                 members.remove(pos);
             } else {
-                members.push(jid.to_string());
+                members.push(jid.clone());
             }
         }
         cx.notify();
     }
 
     /// Opens (creating if needed) a one-to-one chat.
-    pub(super) fn start_chat(&mut self, jid: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_chat(&mut self, jid: Jid, window: &mut Window, cx: &mut Context<Self>) {
         self.store.ensure_chat(&jid);
         self.set_sidebar(SidebarMode::Chats, window, cx);
         self.chat_rows_dirty = true;
@@ -101,7 +102,7 @@ impl Wpui {
     }
 
     pub(super) fn open_group_panel(&mut self, cx: &mut Context<Self>) {
-        let Some(jid) = self.selected.clone().filter(|j| j.ends_with("@g.us")) else { return };
+        let Some(jid) = self.selected.clone().filter(|j| j.is_group()) else { return };
         if self.group_panel.as_ref().is_some_and(|p| p.jid == jid) {
             self.group_panel = None;
         } else {
@@ -170,7 +171,7 @@ impl Wpui {
 
     pub(super) fn render_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mode = self.sidebar_mode.clone();
-        let (title, selected, action_label): (&str, Vec<String>, Option<&str>) = match &mode {
+        let (title, selected, action_label): (&str, Vec<Jid>, Option<&str>) = match &mode {
             SidebarMode::NewChat => ("New chat", Vec::new(), None),
             SidebarMode::NewGroup { members, naming: false } => ("Add group members", members.clone(), Some("Next")),
             SidebarMode::NewGroup { naming: true, .. } => ("New group", Vec::new(), Some("Create")),
@@ -374,7 +375,7 @@ impl Wpui {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme::text_secondary())
-                                                .child(format!("+{}", jid.split('@').next().unwrap_or(""))),
+                                                .child(format!("+{}", jid.user())),
                                         ),
                                 )
                                 .when(picking, |el| el.child(checkbox(checked)))
@@ -535,7 +536,7 @@ impl Wpui {
         members.sort_by_key(|m| (!self.store.is_me(&m.jid), !m.admin));
         let member_rows = members.into_iter().map(|m| {
             let who = m.phone.clone().unwrap_or_else(|| m.jid.clone());
-            let is_me = self.store.is_me(&m.jid) || m.phone.as_deref().is_some_and(|p| self.store.is_me(p));
+            let is_me = self.store.is_me(&m.jid) || m.phone.as_ref().is_some_and(|p| self.store.is_me(p));
             let name = if is_me { "You".to_string() } else { self.store.sender_name(&who, None).name };
             let show_tools = me_admin && !is_me && !m.creator;
             let row_group = SharedString::from(format!("m-{}", m.jid));
@@ -563,7 +564,7 @@ impl Wpui {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child(format!("+{}", p.split('@').next().unwrap_or(""))),
+                                    .child(format!("+{}", p.user())),
                             )
                         }),
                 )

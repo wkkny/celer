@@ -6,6 +6,7 @@ use std::ops::Range;
 use gpui::{HighlightStyle, InteractiveText, StyledText, UnderlineStyle};
 
 use super::*;
+use crate::domain::model::MessageId;
 
 /// A link preview as shown in a bubble.
 #[derive(Clone, PartialEq)]
@@ -34,7 +35,7 @@ fn link_color(on_accent: bool) -> Rgba {
 }
 
 /// Message text with its links coloured, underlined and clickable.
-pub(super) fn rich_text(id: &str, text: &SharedString, links: &[Range<usize>], on_accent: bool) -> AnyElement {
+pub(super) fn rich_text(id: &MessageId, text: &SharedString, links: &[Range<usize>], on_accent: bool) -> AnyElement {
     if links.is_empty() {
         return text.clone().into_any_element();
     }
@@ -58,7 +59,7 @@ pub(super) fn rich_text(id: &str, text: &SharedString, links: &[Range<usize>], o
 }
 
 /// The card shown above a message's text when it carries a link preview.
-pub(super) fn preview_card(id: &str, p: &PreviewRow, on_accent: bool) -> impl IntoElement {
+pub(super) fn preview_card(id: &MessageId, p: &PreviewRow, on_accent: bool) -> impl IntoElement {
     let (bg, title_color, detail_color) = if on_accent {
         (rgba(0xffffff_26), rgb(0xffffff), rgba(0xffffff_cc))
     } else {
@@ -145,7 +146,7 @@ impl Wpui {
         if !self.links_panel {
             return None;
         }
-        let chat = self.selected.as_deref().and_then(|j| self.store.get(j))?;
+        let chat = self.selected.as_ref().and_then(|j| self.store.get(j))?;
         let links = self.shared_links(chat);
         let count = links.len();
         let rows = Rc::new(links);

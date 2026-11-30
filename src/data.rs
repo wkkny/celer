@@ -12,7 +12,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::model::{
-    Chat, Delivery, HistoryChat, ME, Media, MediaKind, Message, NameKind, Reaction, WaMessage,
+    Chat, Delivery, HistoryChat, Jid, Media, MediaKind, Message, MessageId, NameKind, Reaction,
+    Reactor, WaMessage,
 };
 
 pub fn data_dir() -> PathBuf {
@@ -22,20 +23,35 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
-/// `~/Library/Application Support/wpui/media/<what>/<chat>/`, created on demand.
-pub fn media_dir(what: &str, chat: &str) -> PathBuf {
-    let dir = data_dir().join("media").join(what).join(file_stem(chat));
+/// An id or name made safe to use as a file or folder name.
+pub fn safe_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+/// `~/Library/Application Support/wpui/media/<what>/<folder>/`, created on demand.
+fn media_folder(what: &str, folder: &str) -> PathBuf {
+    let dir = data_dir().join("media").join(what).join(safe_name(folder));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-/// A file-system-safe version of a WhatsApp id.
-pub fn file_stem(id: &str) -> String {
-    id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+/// A chat's media folder: `media/<what>/<chat>/`.
+pub fn media_dir(what: &str, chat: &Jid) -> PathBuf {
+    media_folder(what, chat.as_str())
+}
+
+/// Our copies of GIFs and stickers kept for re-sending: `media/files/saved/`.
+pub fn saved_media_dir() -> PathBuf {
+    media_folder("files", "saved")
+}
+
+/// A file-system-safe version of a message id.
+pub fn file_stem(id: &MessageId) -> String {
+    safe_name(id.as_str())
 }
 
 /// Where a message's downloaded media file lives.
-pub fn media_file_path(chat: &str, id: &str, media: &Media) -> PathBuf {
+pub fn media_file_path(chat: &Jid, id: &MessageId, media: &Media) -> PathBuf {
     let ext = media
         .file_name
         .as_deref()
@@ -187,16 +203,16 @@ pub fn link_domain(url: &str) -> String {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Store {
-    chats: HashMap<String, Chat>,
+    chats: HashMap<Jid, Chat>,
     /// Everyone we know a name for, chat or not (group members included).
     #[serde(default)]
-    contacts: HashMap<String, Contact>,
+    contacts: HashMap<Jid, Contact>,
     /// WhatsApp's private per-user ids (`…@lid`) → phone-number JIDs.
     #[serde(default)]
-    aliases: HashMap<String, String>,
+    aliases: HashMap<Jid, Jid>,
     /// Our own JIDs.
     #[serde(default)]
-    me: Vec<String>,
+    me: Vec<Jid>,
     /// Our own display name and profile picture.
     #[serde(default)]
     me_name: Option<String>,
@@ -224,7 +240,7 @@ pub struct SenderName {
     /// Their number, shown beside a push name so look-alikes can be told apart.
     pub phone: Option<String>,
     /// Stable key for picking their colour.
-    pub key: String,
+    pub key: Jid,
 }
 
 /// WhatsApp sends a masked number (`+91••••••33`) instead of a name for
@@ -244,14 +260,6 @@ fn better_name(existing: Option<String>, other: Option<String>) -> Option<String
         (Some(e), _) if is_real_name(e) => existing,
         (_, Some(o)) if is_real_name(o) => other,
         _ => existing.or(other),
-    }
-}
-
-/// `123:4@s.whatsapp.net` → `123@s.whatsapp.net` (drop the device part).
-fn bare(jid: &str) -> String {
-    match jid.split_once('@') {
-        Some((user, server)) => format!("{}@{server}", user.split(':').next().unwrap_or(user)),
-        None => jid.to_string(),
     }
 }
 
@@ -310,7 +318,7 @@ impl Store {
             let mut stmt = conn.prepare("SELECT jid, saved, push FROM contacts")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    Jid::new(r.get::<_, String>(0)?),
                     Contact {
                         saved: r.get(1)?,
                         push: r.get(2)?,
@@ -325,7 +333,9 @@ impl Store {
 
         {
             let mut stmt = conn.prepare("SELECT lid, pn FROM aliases")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map([], |r| {
+                Ok((Jid::new(r.get::<_, String>(0)?), Jid::new(r.get::<_, String>(1)?)))
+            })?;
             for row in rows {
                 let (lid, pn) = row?;
                 store.aliases.insert(lid, pn);
@@ -338,7 +348,7 @@ impl Store {
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(Chat {
-                    jid: r.get(0)?,
+                    jid: Jid::new(r.get::<_, String>(0)?),
                     name: r.get(1)?,
                     push_name: r.get(2)?,
                     unread: r.get::<_, i64>(3)? as usize,
@@ -364,7 +374,7 @@ impl Store {
                 let Ok(message) = serde_json::from_str::<Message>(&payload) else {
                     continue;
                 };
-                if let Some(chat) = store.chats.get_mut(&chat_jid) {
+                if let Some(chat) = store.chats.get_mut(&Jid::new(chat_jid)) {
                     chat.messages.push(message);
                 }
             }
@@ -411,14 +421,14 @@ impl Store {
                 "INSERT INTO contacts(jid, saved, push) VALUES(?1, ?2, ?3)",
             )?;
             for (jid, contact) in &self.contacts {
-                stmt.execute(params![jid, contact.saved, contact.push])?;
+                stmt.execute(params![jid.as_str(), contact.saved, contact.push])?;
             }
         }
 
         {
             let mut stmt = tx.prepare("INSERT INTO aliases(lid, pn) VALUES(?1, ?2)")?;
             for (lid, pn) in &self.aliases {
-                stmt.execute(params![lid, pn])?;
+                stmt.execute(params![lid.as_str(), pn.as_str()])?;
             }
         }
 
@@ -433,7 +443,7 @@ impl Store {
             )?;
             for chat in self.chats.values() {
                 chat_stmt.execute(params![
-                    chat.jid,
+                    chat.jid.as_str(),
                     chat.name,
                     chat.push_name,
                     chat.unread as i64,
@@ -442,7 +452,12 @@ impl Store {
                 ])?;
                 for message in &chat.messages {
                     let payload = serde_json::to_string(message).unwrap_or_else(|_| "{}".into());
-                    msg_stmt.execute(params![chat.jid, message.id, message.timestamp, payload])?;
+                    msg_stmt.execute(params![
+                        chat.jid.as_str(),
+                        message.id.as_str(),
+                        message.timestamp,
+                        payload,
+                    ])?;
                 }
             }
         }
@@ -464,16 +479,16 @@ impl Store {
         let _ = std::fs::remove_file(json_legacy_path().with_extension("json.bak"));
     }
 
-    pub fn get(&self, jid: &str) -> Option<&Chat> {
+    pub fn get(&self, jid: &Jid) -> Option<&Chat> {
         self.chats.get(jid)
     }
 
-    pub fn get_mut(&mut self, jid: &str) -> Option<&mut Chat> {
+    pub fn get_mut(&mut self, jid: &Jid) -> Option<&mut Chat> {
         self.chats.get_mut(jid)
     }
 
-    fn entry(&mut self, jid: &str) -> &mut Chat {
-        self.chats.entry(jid.to_string()).or_insert_with(|| Chat::new(jid.to_string()))
+    fn entry(&mut self, jid: &Jid) -> &mut Chat {
+        self.chats.entry(jid.clone()).or_insert_with(|| Chat::new(jid.clone()))
     }
 
     /// Chats ordered by most recent activity, empty ones last.
@@ -484,7 +499,7 @@ impl Store {
     }
 
     /// Chats whose profile picture hasn't been checked in the last day.
-    pub fn stale_avatars(&self) -> Vec<String> {
+    pub fn stale_avatars(&self) -> Vec<Jid> {
         let cutoff = now() - 24 * 60 * 60;
         let mut chats: Vec<&Chat> = self
             .chats
@@ -496,7 +511,7 @@ impl Store {
         chats.into_iter().map(|c| c.jid.clone()).collect()
     }
 
-    pub fn set_avatar(&mut self, jid: &str, path: Option<PathBuf>) {
+    pub fn set_avatar(&mut self, jid: &Jid, path: Option<PathBuf>) {
         if let Some(chat) = self.chats.get_mut(jid) {
             chat.avatar = path;
             chat.avatar_checked = now();
@@ -512,13 +527,13 @@ impl Store {
 
     /// People to start a chat with or add to a group: everyone with a name and
     /// a phone number, best names first, filtered by `query`.
-    pub fn contact_list(&self, query: &str) -> Vec<(String, String)> {
+    pub fn contact_list(&self, query: &str) -> Vec<(Jid, String)> {
         let query = query.to_lowercase();
         let digits: String = query.chars().filter(|c| c.is_ascii_digit()).collect();
-        let mut list: Vec<(String, String)> = self
+        let mut list: Vec<(Jid, String)> = self
             .contacts
             .iter()
-            .filter(|(jid, _)| jid.ends_with("@s.whatsapp.net") && !self.is_me(jid))
+            .filter(|(jid, _)| jid.is_phone() && !self.is_me(jid))
             .filter_map(|(jid, c)| {
                 let name = c
                     .saved
@@ -530,7 +545,7 @@ impl Store {
             .filter(|(jid, name)| {
                 query.is_empty()
                     || name.to_lowercase().contains(&query)
-                    || (!digits.is_empty() && jid.contains(&digits))
+                    || (!digits.is_empty() && jid.as_str().contains(&digits))
             })
             .collect();
         // Saved contacts before "~" names, then alphabetical.
@@ -539,7 +554,7 @@ impl Store {
     }
 
     /// Makes sure a chat exists (for starting a new conversation).
-    pub fn ensure_chat(&mut self, jid: &str) {
+    pub fn ensure_chat(&mut self, jid: &Jid) {
         let name = self.contacts.get(jid).and_then(|c| c.saved.clone().or(c.push.clone()));
         let chat = self.entry(jid);
         if chat.name.is_none() {
@@ -551,14 +566,14 @@ impl Store {
     /// server still has them). Previews embedded in messages are kept.
     /// GIFs or stickers seen in any chat, newest first, each once.
     /// Returns (chat, message id, media) so missing files can be fetched.
-    pub fn saved_media(&self, kind: MediaKind) -> Vec<(String, String, Media)> {
-        let mut found: Vec<(i64, (&str, &str), &Media)> = self
+    pub fn saved_media(&self, kind: MediaKind) -> Vec<(Jid, MessageId, Media)> {
+        let mut found: Vec<(i64, (&Jid, &MessageId), &Media)> = self
             .chats
             .values()
-            .flat_map(|c| c.messages.iter().map(move |m| (c.jid.as_str(), m)))
+            .flat_map(|c| c.messages.iter().map(move |m| (&c.jid, m)))
             .filter(|(_, m)| !m.deleted)
             .filter_map(|(chat, m)| {
-                m.media.as_ref().filter(|media| media.kind == kind).map(|media| (m.timestamp, (chat, m.id.as_str()), media))
+                m.media.as_ref().filter(|media| media.kind == kind).map(|media| (m.timestamp, (chat, &m.id), media))
             })
             // Sendable: we have the file, or the CDN reference to forward.
             // Sendable: we have the file, or a CDN reference not yet known to
@@ -579,7 +594,7 @@ impl Store {
                     .unwrap_or_else(|| media.file.as_ref().map(|f| f.to_string_lossy().as_bytes().to_vec()).unwrap_or_default());
                 seen.insert(key)
             })
-            .map(|(_, (chat, id), media)| (chat.to_string(), id.to_string(), media.clone()))
+            .map(|(_, (chat, id), media)| (chat.clone(), id.clone(), media.clone()))
             .take(120)
             .collect()
     }
@@ -647,7 +662,7 @@ impl Store {
         // The same person can have two threads (number and private id) with
         // different names on each; a real name beats a masked number.
         if let Some(name) = h.name.as_deref().filter(|n| is_real_name(n))
-            && !h.chat.ends_with("@g.us")
+            && !h.chat.is_group()
         {
             let key = self.canonical(&h.chat);
             let contact = self.contacts.entry(key).or_default();
@@ -702,32 +717,28 @@ impl Store {
 
     /// (name, phone number, picture) of the linked account.
     pub fn profile(&self) -> (Option<String>, Option<String>, Option<PathBuf>) {
-        let phone = self
-            .me
-            .iter()
-            .find_map(|j| j.strip_suffix("@s.whatsapp.net"))
-            .map(|n| format!("+{n}"));
+        let phone = self.me.iter().find_map(|j| j.phone());
         (self.me_name.clone(), phone, self.me_avatar.clone().filter(|p| p.exists()))
     }
 
-    pub fn set_me(&mut self, jids: Vec<String>) {
-        self.me = jids.iter().map(|j| bare(j)).collect();
+    pub fn set_me(&mut self, jids: Vec<Jid>) {
+        self.me = jids.into_iter().map(|j| j.bare()).collect();
     }
 
-    pub fn is_me(&self, jid: &str) -> bool {
-        let jid = bare(jid);
+    pub fn is_me(&self, jid: &Jid) -> bool {
+        let jid = jid.bare();
         self.me.contains(&jid) || self.me.contains(&self.canonical(&jid))
     }
 
     /// The phone-number JID for `jid` when we know it, else `jid` itself.
-    pub fn canonical(&self, jid: &str) -> String {
-        let jid = bare(jid);
+    pub fn canonical(&self, jid: &Jid) -> Jid {
+        let jid = jid.bare();
         self.aliases.get(&jid).cloned().unwrap_or(jid)
     }
 
-    pub fn add_aliases(&mut self, pairs: Vec<(String, String)>) {
+    pub fn add_aliases(&mut self, pairs: Vec<(Jid, Jid)>) {
         for (lid, pn) in pairs {
-            let (lid, pn) = (bare(&lid), bare(&pn));
+            let (lid, pn) = (lid.bare(), pn.bare());
             // Names learnt under the private id move over to the number.
             if let Some(contact) = self.contacts.remove(&lid) {
                 let entry = self.contacts.entry(pn.clone()).or_default();
@@ -738,7 +749,7 @@ impl Store {
         }
     }
 
-    fn learn_push_name(&mut self, jid: &str, name: &str) {
+    fn learn_push_name(&mut self, jid: &Jid, name: &str) {
         if !is_real_name(name) {
             return;
         }
@@ -774,11 +785,9 @@ impl Store {
     }
 
     /// Best label for a group message's sender.
-    pub fn sender_name(&self, sender_jid: &str, fallback_push: Option<&str>) -> SenderName {
+    pub fn sender_name(&self, sender_jid: &Jid, fallback_push: Option<&str>) -> SenderName {
         let key = self.canonical(sender_jid);
-        let phone = key
-            .strip_suffix("@s.whatsapp.net")
-            .map(|user| format!("+{user}"));
+        let phone = key.phone();
         let contact = self.contacts.get(&key);
         if let Some(saved) = contact.and_then(|c| c.saved.clone()).filter(|n| is_real_name(n)) {
             return SenderName { name: saved, phone: None, key };
@@ -796,9 +805,9 @@ impl Store {
         }
     }
 
-    pub fn set_names(&mut self, kind: NameKind, names: Vec<(String, String)>) {
+    pub fn set_names(&mut self, kind: NameKind, names: Vec<(Jid, String)>) {
         for (jid, name) in names {
-            if !is_real_name(&name) && !jid.ends_with("@g.us") {
+            if !is_real_name(&name) && !jid.is_group() {
                 continue;
             }
             let contact = self.contacts.entry(self.canonical(&jid)).or_default();
@@ -821,11 +830,11 @@ impl Store {
         }
     }
 
-    pub fn add_local(&mut self, jid: &str, message: Message) {
+    pub fn add_local(&mut self, jid: &Jid, message: Message) {
         self.entry(jid).insert(message);
     }
 
-    pub fn set_delivery(&mut self, jid: &str, ids: &[String], delivery: Delivery) -> bool {
+    pub fn set_delivery(&mut self, jid: &Jid, ids: &[MessageId], delivery: Delivery) -> bool {
         let Some(chat) = self.chats.get_mut(jid) else { return false };
         let mut changed = false;
         for m in chat.messages.iter_mut().filter(|m| m.from_me && ids.contains(&m.id)) {
@@ -839,12 +848,15 @@ impl Store {
     }
 
     /// Sets (or with an empty emoji, clears) `sender`'s reaction on a message.
-    pub fn apply_reaction(&mut self, chat: &str, target: &str, sender: &str, emoji: &str) -> bool {
-        let sender = if sender == ME { ME.to_string() } else { self.canonical(sender) };
+    pub fn apply_reaction(&mut self, chat: &Jid, target: &MessageId, sender: &Reactor, emoji: &str) -> bool {
+        let sender = match sender {
+            Reactor::Me => Reactor::Me,
+            Reactor::Member(j) => Reactor::Member(self.canonical(j)),
+        };
         let Some(message) = self
             .chats
             .get_mut(chat)
-            .and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == target))
+            .and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *target))
         else {
             return false;
         };
@@ -857,8 +869,8 @@ impl Store {
 
     /// "Delete for everyone": keep a placeholder, drop everything else
     /// (including any downloaded file).
-    pub fn mark_deleted(&mut self, chat: &str, id: &str) -> bool {
-        let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == id)) else {
+    pub fn mark_deleted(&mut self, chat: &Jid, id: &MessageId) -> bool {
+        let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *id)) else {
             return false;
         };
         if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()) {
@@ -877,15 +889,15 @@ impl Store {
     }
 
     /// "Delete for me" elsewhere: the message disappears entirely.
-    pub fn remove_message(&mut self, chat: &str, id: &str) -> bool {
+    pub fn remove_message(&mut self, chat: &Jid, id: &MessageId) -> bool {
         let Some(c) = self.chats.get_mut(chat) else { return false };
         let before = c.messages.len();
-        c.messages.retain(|m| m.id != id);
+        c.messages.retain(|m| m.id != *id);
         c.messages.len() != before
     }
 
-    pub fn edit_message(&mut self, chat: &str, id: &str, text: String) -> bool {
-        let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == id)) else {
+    pub fn edit_message(&mut self, chat: &Jid, id: &MessageId, text: String) -> bool {
+        let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *id)) else {
             return false;
         };
         if m.deleted {
@@ -900,7 +912,7 @@ impl Store {
         true
     }
 
-    pub fn clear_chat(&mut self, chat: &str, delete: bool) {
+    pub fn clear_chat(&mut self, chat: &Jid, delete: bool) {
         if delete {
             self.chats.remove(chat);
         } else if let Some(c) = self.chats.get_mut(chat) {
@@ -909,26 +921,26 @@ impl Store {
         }
     }
 
-    pub fn message(&self, chat: &str, id: &str) -> Option<&Message> {
-        self.chats.get(chat)?.messages.iter().rev().find(|m| m.id == id)
+    pub fn message(&self, chat: &Jid, id: &MessageId) -> Option<&Message> {
+        self.chats.get(chat)?.messages.iter().rev().find(|m| m.id == *id)
     }
 
-    pub fn media_mut(&mut self, jid: &str, id: &str) -> Option<&mut Media> {
+    pub fn media_mut(&mut self, jid: &Jid, id: &MessageId) -> Option<&mut Media> {
         self.chats
             .get_mut(jid)?
             .messages
             .iter_mut()
             .rev()
-            .find(|m| m.id == id)?
+            .find(|m| m.id == *id)?
             .media
             .as_mut()
     }
 
-    pub fn confirm_sent(&mut self, jid: &str, local_id: &str, id: String) {
+    pub fn confirm_sent(&mut self, jid: &Jid, local_id: &MessageId, id: MessageId) {
         if let Some(m) = self
             .chats
             .get_mut(jid)
-            .and_then(|c| c.messages.iter_mut().find(|m| m.id == local_id))
+            .and_then(|c| c.messages.iter_mut().find(|m| m.id == *local_id))
         {
             m.id = id;
             if m.delivery == Delivery::Pending {
@@ -937,11 +949,11 @@ impl Store {
         }
     }
 
-    pub fn fail_sent(&mut self, jid: &str, local_id: &str) {
+    pub fn fail_sent(&mut self, jid: &Jid, local_id: &MessageId) {
         if let Some(m) = self
             .chats
             .get_mut(jid)
-            .and_then(|c| c.messages.iter_mut().find(|m| m.id == local_id))
+            .and_then(|c| c.messages.iter_mut().find(|m| m.id == *local_id))
         {
             m.delivery = Delivery::Failed;
         }
@@ -1009,9 +1021,17 @@ mod tests {
     use crate::domain::model::{LinkPreview, MediaSource, Quote};
     use std::path::PathBuf;
 
-    fn chat(jid: &str) -> Chat {
+    fn jid(s: &str) -> Jid {
+        Jid::new(s)
+    }
+
+    fn mid(s: &str) -> MessageId {
+        MessageId::new(s)
+    }
+
+    fn chat(s: &str) -> Chat {
         Chat {
-            jid: jid.into(),
+            jid: jid(s),
             name: None,
             push_name: None,
             messages: Vec::new(),
@@ -1024,7 +1044,7 @@ mod tests {
 
     fn msg(id: &str, text: &str, ts: i64, from_me: bool) -> Message {
         Message {
-            id: id.into(),
+            id: mid(id),
             text: text.into(),
             timestamp: ts,
             from_me,
@@ -1042,8 +1062,8 @@ mod tests {
 
     fn wa_msg(chat: &str, id: &str, text: &str, ts: i64, from_me: bool) -> WaMessage {
         WaMessage {
-            chat: chat.into(),
-            id: id.into(),
+            chat: jid(chat),
+            id: mid(id),
             from_me,
             text: text.into(),
             timestamp: ts,
@@ -1088,8 +1108,8 @@ mod tests {
 
     #[test]
     fn file_stem_sanitizes() {
-        assert_eq!(file_stem("123@s.whatsapp.net"), "123_s_whatsapp_net");
-        assert_eq!(file_stem("ab-cd"), "ab_cd");
+        assert_eq!(file_stem(&mid("123@s.whatsapp.net")), "123_s_whatsapp_net");
+        assert_eq!(file_stem(&mid("ab-cd")), "ab_cd");
     }
 
     #[test]
@@ -1145,9 +1165,9 @@ mod tests {
 
     #[test]
     fn bare_drops_device_part() {
-        assert_eq!(bare("123:4@s.whatsapp.net"), "123@s.whatsapp.net");
-        assert_eq!(bare("123@s.whatsapp.net"), "123@s.whatsapp.net");
-        assert_eq!(bare("no-at"), "no-at");
+        assert_eq!(jid("123:4@s.whatsapp.net").bare(), jid("123@s.whatsapp.net"));
+        assert_eq!(jid("123@s.whatsapp.net").bare(), jid("123@s.whatsapp.net"));
+        assert_eq!(jid("no-at").bare(), jid("no-at"));
     }
 
     #[test]
@@ -1184,84 +1204,84 @@ mod tests {
     #[test]
     fn add_live_dedup_order_unread() {
         let mut store = Store::default();
-        let chat_id = "111@s.whatsapp.net";
+        let chat_id = jid("111@s.whatsapp.net");
 
-        assert!(store.add_live(wa_msg(chat_id, "b", "second", 200, false), false));
-        assert!(store.add_live(wa_msg(chat_id, "a", "first", 100, false), false));
-        assert!(!store.add_live(wa_msg(chat_id, "a", "first-again", 100, false), false));
+        assert!(store.add_live(wa_msg(chat_id.as_str(), "b", "second", 200, false), false));
+        assert!(store.add_live(wa_msg(chat_id.as_str(), "a", "first", 100, false), false));
+        assert!(!store.add_live(wa_msg(chat_id.as_str(), "a", "first-again", 100, false), false));
 
-        let c = store.get(chat_id).unwrap();
+        let c = store.get(&chat_id).unwrap();
         assert_eq!(c.messages.len(), 2);
-        assert_eq!(c.messages[0].id, "a");
-        assert_eq!(c.messages[1].id, "b");
+        assert_eq!(c.messages[0].id, mid("a"));
+        assert_eq!(c.messages[1].id, mid("b"));
         assert_eq!(c.unread, 2);
 
         // Open chat: no unread bump.
-        assert!(store.add_live(wa_msg(chat_id, "c", "open", 300, false), true));
-        assert_eq!(store.get(chat_id).unwrap().unread, 2);
+        assert!(store.add_live(wa_msg(chat_id.as_str(), "c", "open", 300, false), true));
+        assert_eq!(store.get(&chat_id).unwrap().unread, 2);
 
         // Outgoing clears unread.
-        assert!(store.add_live(wa_msg(chat_id, "d", "me", 400, true), false));
-        assert_eq!(store.get(chat_id).unwrap().unread, 0);
+        assert!(store.add_live(wa_msg(chat_id.as_str(), "d", "me", 400, true), false));
+        assert_eq!(store.get(&chat_id).unwrap().unread, 0);
     }
 
     #[test]
     fn add_live_clears_typing_and_fills_media_on_dup() {
         let mut store = Store::default();
-        let chat_id = "111@s.whatsapp.net";
-        store.ensure_chat(chat_id);
-        store.get_mut(chat_id).unwrap().set_typing("x@s.whatsapp.net".into(), true, false);
-        assert!(!store.get(chat_id).unwrap().typing.is_empty());
+        let chat_id = jid("111@s.whatsapp.net");
+        store.ensure_chat(&chat_id);
+        store.get_mut(&chat_id).unwrap().set_typing(jid("x@s.whatsapp.net"), true, false);
+        assert!(!store.get(&chat_id).unwrap().typing.is_empty());
 
-        let mut first = wa_msg(chat_id, "m1", "Photo", 100, false);
+        let mut first = wa_msg(chat_id.as_str(), "m1", "Photo", 100, false);
         assert!(store.add_live(first.clone(), true));
-        assert!(store.get(chat_id).unwrap().typing.is_empty());
+        assert!(store.get(&chat_id).unwrap().typing.is_empty());
 
         first.media = Some(media(MediaKind::Image));
         assert!(!store.add_live(first, true));
-        assert!(store.get(chat_id).unwrap().messages[0].media.is_some());
+        assert!(store.get(&chat_id).unwrap().messages[0].media.is_some());
     }
 
     #[test]
     fn add_history_max_unread_and_insert() {
         let mut store = Store::default();
-        let chat_id = "222@s.whatsapp.net";
+        let chat_id = jid("222@s.whatsapp.net");
         store.add_history(HistoryChat {
-            chat: chat_id.into(),
+            chat: chat_id.clone(),
             name: Some("Pat".into()),
             unread: 3,
             messages: vec![
-                wa_msg(chat_id, "2", "b", 200, false),
-                wa_msg(chat_id, "1", "a", 100, false),
+                wa_msg(chat_id.as_str(), "2", "b", 200, false),
+                wa_msg(chat_id.as_str(), "1", "a", 100, false),
             ],
         });
         store.add_history(HistoryChat {
-            chat: chat_id.into(),
+            chat: chat_id.clone(),
             name: None,
             unread: 1,
-            messages: vec![wa_msg(chat_id, "2", "b", 200, false)],
+            messages: vec![wa_msg(chat_id.as_str(), "2", "b", 200, false)],
         });
-        let c = store.get(chat_id).unwrap();
+        let c = store.get(&chat_id).unwrap();
         assert_eq!(c.unread, 3);
         assert_eq!(c.messages.len(), 2);
         assert_eq!(c.name.as_deref(), Some("Pat"));
-        assert_eq!(store.contacts[chat_id].push.as_deref(), Some("Pat"));
+        assert_eq!(store.contacts[&chat_id].push.as_deref(), Some("Pat"));
     }
 
     #[test]
     fn unread_receipts_take_last_unread_incoming() {
         let mut store = Store::default();
-        let chat_id = "333@s.whatsapp.net";
+        let chat_id = jid("333@s.whatsapp.net");
         for (id, ts, from_me) in [("a", 1, false), ("b", 2, true), ("c", 3, false), ("d", 4, false)] {
-            let mut m = wa_msg(chat_id, id, id, ts, from_me);
-            m.sender_jid = (!from_me).then(|| "sender@s.whatsapp.net".into());
+            let mut m = wa_msg(chat_id.as_str(), id, id, ts, from_me);
+            m.sender_jid = (!from_me).then(|| jid("sender@s.whatsapp.net"));
             store.add_live(m, false);
         }
-        store.get_mut(chat_id).unwrap().unread = 2;
-        let receipts = store.get(chat_id).unwrap().unread_receipts();
+        store.get_mut(&chat_id).unwrap().unread = 2;
+        let receipts = store.get(&chat_id).unwrap().unread_receipts();
         assert_eq!(receipts.len(), 2);
-        assert_eq!(receipts[0].0, "d");
-        assert_eq!(receipts[1].0, "c");
+        assert_eq!(receipts[0].0, mid("d"));
+        assert_eq!(receipts[1].0, mid("c"));
     }
 
     // --- aliases / names ---
@@ -1269,21 +1289,21 @@ mod tests {
     #[test]
     fn aliases_canonical_and_contact_merge() {
         let mut store = Store::default();
-        let lid = "999@lid";
-        let pn = "15550001111@s.whatsapp.net";
+        let lid = jid("999@lid");
+        let pn = jid("15550001111@s.whatsapp.net");
         store.contacts.insert(
-            lid.into(),
+            lid.clone(),
             Contact { saved: Some("SavedLid".into()), push: Some("PushLid".into()) },
         );
         store.contacts.insert(
-            pn.into(),
+            pn.clone(),
             Contact { saved: None, push: Some("PushPn".into()) },
         );
-        store.add_aliases(vec![(lid.into(), pn.into())]);
-        assert_eq!(store.canonical(lid), pn);
-        assert_eq!(store.canonical("999:2@lid"), pn);
-        assert!(!store.contacts.contains_key(lid));
-        let c = &store.contacts[pn];
+        store.add_aliases(vec![(lid.clone(), pn.clone())]);
+        assert_eq!(store.canonical(&lid), pn);
+        assert_eq!(store.canonical(&jid("999:2@lid")), pn);
+        assert!(!store.contacts.contains_key(&lid));
+        let c = &store.contacts[&pn];
         assert_eq!(c.saved.as_deref(), Some("SavedLid"));
         assert_eq!(c.push.as_deref(), Some("PushPn")); // existing real push kept
     }
@@ -1291,16 +1311,16 @@ mod tests {
     #[test]
     fn set_names_saved_beats_push_on_chat() {
         let mut store = Store::default();
-        let jid = "15550002222@s.whatsapp.net";
-        store.set_names(NameKind::Push, vec![(jid.into(), "Pushy".into())]);
+        let id = jid("15550002222@s.whatsapp.net");
+        store.set_names(NameKind::Push, vec![(id.clone(), "Pushy".into())]);
         // Push alone does not create a chat.
-        assert!(store.get(jid).is_none());
-        store.set_names(NameKind::Saved, vec![(jid.into(), "Saved".into())]);
-        assert_eq!(store.get(jid).unwrap().name.as_deref(), Some("Saved"));
-        store.set_names(NameKind::Push, vec![(jid.into(), "Pushy".into())]);
-        assert_eq!(store.get(jid).unwrap().name.as_deref(), Some("Saved"));
-        assert_eq!(store.get(jid).unwrap().push_name.as_deref(), Some("Pushy"));
-        let sn = store.sender_name(jid, None);
+        assert!(store.get(&id).is_none());
+        store.set_names(NameKind::Saved, vec![(id.clone(), "Saved".into())]);
+        assert_eq!(store.get(&id).unwrap().name.as_deref(), Some("Saved"));
+        store.set_names(NameKind::Push, vec![(id.clone(), "Pushy".into())]);
+        assert_eq!(store.get(&id).unwrap().name.as_deref(), Some("Saved"));
+        assert_eq!(store.get(&id).unwrap().push_name.as_deref(), Some("Pushy"));
+        let sn = store.sender_name(&id, None);
         assert_eq!(sn.name, "Saved");
         assert!(sn.phone.is_none());
     }
@@ -1308,15 +1328,15 @@ mod tests {
     #[test]
     fn sender_name_push_and_phone_fallback() {
         let mut store = Store::default();
-        let jid = "15550003333@s.whatsapp.net";
-        store.set_names(NameKind::Push, vec![(jid.into(), "Zo".into())]);
+        let id = jid("15550003333@s.whatsapp.net");
+        store.set_names(NameKind::Push, vec![(id.clone(), "Zo".into())]);
         // Force a contact entry without creating a chat: learn via contacts.
-        store.contacts.insert(jid.into(), Contact { saved: None, push: Some("Zo".into()) });
-        let sn = store.sender_name(jid, None);
+        store.contacts.insert(id.clone(), Contact { saved: None, push: Some("Zo".into()) });
+        let sn = store.sender_name(&id, None);
         assert_eq!(sn.name, "~ Zo");
         assert_eq!(sn.phone.as_deref(), Some("+15550003333"));
 
-        let unknown = store.sender_name("someone@lid", None);
+        let unknown = store.sender_name(&jid("someone@lid"), None);
         assert_eq!(unknown.name, "Unknown member");
     }
 
@@ -1325,76 +1345,78 @@ mod tests {
     #[test]
     fn set_delivery_never_downgrades() {
         let mut store = Store::default();
-        let jid = "1@s.whatsapp.net";
+        let id = jid("1@s.whatsapp.net");
         let mut m = msg("x", "hi", 1, true);
         m.delivery = Delivery::Delivered;
-        store.add_local(jid, m);
-        assert!(!store.set_delivery(jid, &["x".into()], Delivery::Sent));
-        assert_eq!(store.message(jid, "x").unwrap().delivery, Delivery::Delivered);
-        assert!(store.set_delivery(jid, &["x".into()], Delivery::Read));
-        assert_eq!(store.message(jid, "x").unwrap().delivery, Delivery::Read);
+        store.add_local(&id, m);
+        assert!(!store.set_delivery(&id, &[mid("x")], Delivery::Sent));
+        assert_eq!(store.message(&id, &mid("x")).unwrap().delivery, Delivery::Delivered);
+        assert!(store.set_delivery(&id, &[mid("x")], Delivery::Read));
+        assert_eq!(store.message(&id, &mid("x")).unwrap().delivery, Delivery::Read);
     }
 
     #[test]
     fn confirm_and_fail_sent() {
         let mut store = Store::default();
-        let jid = "1@s.whatsapp.net";
+        let id = jid("1@s.whatsapp.net");
         let mut m = msg("local", "hi", 1, true);
         m.delivery = Delivery::Pending;
-        store.add_local(jid, m);
-        store.confirm_sent(jid, "local", "server".into());
-        assert_eq!(store.message(jid, "server").unwrap().delivery, Delivery::Sent);
-        store.fail_sent(jid, "server");
-        assert_eq!(store.message(jid, "server").unwrap().delivery, Delivery::Failed);
+        store.add_local(&id, m);
+        store.confirm_sent(&id, &mid("local"), mid("server"));
+        assert_eq!(store.message(&id, &mid("server")).unwrap().delivery, Delivery::Sent);
+        store.fail_sent(&id, &mid("server"));
+        assert_eq!(store.message(&id, &mid("server")).unwrap().delivery, Delivery::Failed);
     }
 
     #[test]
     fn apply_reaction_add_replace_remove() {
         let mut store = Store::default();
-        let jid = "1@s.whatsapp.net";
-        store.add_local(jid, msg("m", "hi", 1, false));
-        assert!(store.apply_reaction(jid, "m", "a@s.whatsapp.net", "👍"));
-        assert_eq!(store.message(jid, "m").unwrap().reactions.len(), 1);
-        assert!(store.apply_reaction(jid, "m", "a@s.whatsapp.net", "❤️"));
-        assert_eq!(store.message(jid, "m").unwrap().reactions[0].emoji, "❤️");
-        assert!(store.apply_reaction(jid, "m", "a@s.whatsapp.net", ""));
-        assert!(store.message(jid, "m").unwrap().reactions.is_empty());
-        assert!(store.apply_reaction(jid, "m", ME, "😂"));
-        assert_eq!(store.message(jid, "m").unwrap().reactions[0].sender, ME);
+        let id = jid("1@s.whatsapp.net");
+        let target = mid("m");
+        let them = Reactor::Member(jid("a@s.whatsapp.net"));
+        store.add_local(&id, msg("m", "hi", 1, false));
+        assert!(store.apply_reaction(&id, &target, &them, "👍"));
+        assert_eq!(store.message(&id, &target).unwrap().reactions.len(), 1);
+        assert!(store.apply_reaction(&id, &target, &them, "❤️"));
+        assert_eq!(store.message(&id, &target).unwrap().reactions[0].emoji, "❤️");
+        assert!(store.apply_reaction(&id, &target, &them, ""));
+        assert!(store.message(&id, &target).unwrap().reactions.is_empty());
+        assert!(store.apply_reaction(&id, &target, &Reactor::Me, "😂"));
+        assert_eq!(store.message(&id, &target).unwrap().reactions[0].sender, Reactor::Me);
     }
 
     #[test]
     fn mark_deleted_edit_remove_clear() {
         let mut store = Store::default();
-        let jid = "1@s.whatsapp.net";
+        let id = jid("1@s.whatsapp.net");
         let mut m = msg("m", "hi", 1, false);
         m.media = Some(media(MediaKind::Image));
-        m.quote = Some(Quote { id: "q".into(), sender_jid: None, text: "q".into() });
-        m.reactions = vec![Reaction { sender: ME.into(), emoji: "👍".into() }];
-        store.add_local(jid, m);
-        store.add_local(jid, msg("n", "bye", 2, false));
+        m.quote = Some(Quote { id: mid("q"), sender_jid: None, text: "q".into() });
+        m.reactions = vec![Reaction { sender: Reactor::Me, emoji: "👍".into() }];
+        store.add_local(&id, m);
+        store.add_local(&id, msg("n", "bye", 2, false));
 
-        assert!(store.edit_message(jid, "m", "edited".into()));
-        assert!(store.message(jid, "m").unwrap().edited);
-        assert_eq!(store.message(jid, "m").unwrap().media.as_ref().unwrap().caption.as_deref(), Some("edited"));
+        assert!(store.edit_message(&id, &mid("m"), "edited".into()));
+        assert!(store.message(&id, &mid("m")).unwrap().edited);
+        assert_eq!(store.message(&id, &mid("m")).unwrap().media.as_ref().unwrap().caption.as_deref(), Some("edited"));
 
-        assert!(store.mark_deleted(jid, "m"));
-        let del = store.message(jid, "m").unwrap();
+        assert!(store.mark_deleted(&id, &mid("m")));
+        let del = store.message(&id, &mid("m")).unwrap();
         assert!(del.deleted);
         assert!(del.text.is_empty());
         assert!(del.media.is_none());
         assert!(del.quote.is_none());
         assert!(del.reactions.is_empty());
-        assert!(!store.edit_message(jid, "m", "nope".into()));
+        assert!(!store.edit_message(&id, &mid("m"), "nope".into()));
 
-        assert!(store.remove_message(jid, "n"));
-        assert!(store.message(jid, "n").is_none());
-        assert_eq!(store.get(jid).unwrap().messages.len(), 1);
+        assert!(store.remove_message(&id, &mid("n")));
+        assert!(store.message(&id, &mid("n")).is_none());
+        assert_eq!(store.get(&id).unwrap().messages.len(), 1);
 
-        store.clear_chat(jid, false);
-        assert!(store.get(jid).unwrap().messages.is_empty());
-        store.clear_chat(jid, true);
-        assert!(store.get(jid).is_none());
+        store.clear_chat(&id, false);
+        assert!(store.get(&id).unwrap().messages.is_empty());
+        store.clear_chat(&id, true);
+        assert!(store.get(&id).is_none());
     }
 
     #[test]
@@ -1423,21 +1445,21 @@ mod tests {
     #[test]
     fn contact_list_filter_sort_and_unread_sorted() {
         let mut store = Store::default();
-        store.set_me(vec!["15550000000@s.whatsapp.net".into()]);
+        store.set_me(vec![jid("15550000000@s.whatsapp.net")]);
         store.contacts.insert(
-            "15551111111@s.whatsapp.net".into(),
+            jid("15551111111@s.whatsapp.net"),
             Contact { saved: Some("Bob".into()), push: None },
         );
         store.contacts.insert(
-            "15552222222@s.whatsapp.net".into(),
+            jid("15552222222@s.whatsapp.net"),
             Contact { saved: None, push: Some("Alice".into()) },
         );
         store.contacts.insert(
-            "15550000000@s.whatsapp.net".into(),
+            jid("15550000000@s.whatsapp.net"),
             Contact { saved: Some("Me".into()), push: None },
         );
         store.contacts.insert(
-            "groupmember@lid".into(),
+            jid("groupmember@lid"),
             Contact { saved: Some("LidOnly".into()), push: None },
         );
 
@@ -1450,12 +1472,12 @@ mod tests {
 
         store.add_live(wa_msg("a@s.whatsapp.net", "1", "x", 10, false), false);
         store.add_live(wa_msg("b@s.whatsapp.net", "2", "y", 20, false), false);
-        store.get_mut("a@s.whatsapp.net").unwrap().unread = 2;
-        store.get_mut("b@s.whatsapp.net").unwrap().unread = 1;
+        store.get_mut(&jid("a@s.whatsapp.net")).unwrap().unread = 2;
+        store.get_mut(&jid("b@s.whatsapp.net")).unwrap().unread = 1;
         assert_eq!(store.total_unread(), 3);
         let sorted = store.sorted();
-        assert_eq!(sorted[0].jid, "b@s.whatsapp.net");
-        assert_eq!(sorted[1].jid, "a@s.whatsapp.net");
+        assert_eq!(sorted[0].jid, jid("b@s.whatsapp.net"));
+        assert_eq!(sorted[1].jid, jid("a@s.whatsapp.net"));
     }
 
     // --- typing ---
@@ -1463,42 +1485,42 @@ mod tests {
     #[test]
     fn chat_set_typing_add_replace_clear() {
         let mut c = chat("g@g.us");
-        c.set_typing("a@s.whatsapp.net".into(), true, false);
+        c.set_typing(jid("a@s.whatsapp.net"), true, false);
         assert_eq!(c.typing.len(), 1);
         assert!(!c.typing[0].recording);
-        c.set_typing("a@s.whatsapp.net".into(), true, true);
+        c.set_typing(jid("a@s.whatsapp.net"), true, true);
         assert_eq!(c.typing.len(), 1);
         assert!(c.typing[0].recording);
-        c.set_typing("a@s.whatsapp.net".into(), false, false);
+        c.set_typing(jid("a@s.whatsapp.net"), false, false);
         assert!(c.typing.is_empty());
     }
 
     #[test]
     fn typing_label_dm_and_group() {
         let mut store = Store::default();
-        for (jid, name) in [
+        for (id, name) in [
             ("1@s.whatsapp.net", "Ann"),
             ("2@s.whatsapp.net", "Ben"),
             ("3@s.whatsapp.net", "Cy"),
             ("4@s.whatsapp.net", "Di"),
         ] {
-            store.contacts.insert(jid.into(), Contact { saved: Some(name.into()), push: None });
+            store.contacts.insert(jid(id), Contact { saved: Some(name.into()), push: None });
         }
 
         let mut dm = chat("1@s.whatsapp.net");
-        dm.set_typing("1@s.whatsapp.net".into(), true, false);
+        dm.set_typing(jid("1@s.whatsapp.net"), true, false);
         assert_eq!(store.typing_label(&dm).as_deref(), Some("typing…"));
-        dm.set_typing("1@s.whatsapp.net".into(), true, true);
+        dm.set_typing(jid("1@s.whatsapp.net"), true, true);
         assert_eq!(store.typing_label(&dm).as_deref(), Some("recording…"));
 
         let mut g = chat("120@g.us");
-        g.set_typing("1@s.whatsapp.net".into(), true, false);
+        g.set_typing(jid("1@s.whatsapp.net"), true, false);
         assert_eq!(store.typing_label(&g).as_deref(), Some("Ann typing…"));
-        g.set_typing("2@s.whatsapp.net".into(), true, false);
+        g.set_typing(jid("2@s.whatsapp.net"), true, false);
         assert_eq!(store.typing_label(&g).as_deref(), Some("Ann and Ben typing…"));
-        g.set_typing("3@s.whatsapp.net".into(), true, false);
+        g.set_typing(jid("3@s.whatsapp.net"), true, false);
         assert_eq!(store.typing_label(&g).as_deref(), Some("Ann, Ben and Cy typing…"));
-        g.set_typing("4@s.whatsapp.net".into(), true, true);
+        g.set_typing(jid("4@s.whatsapp.net"), true, true);
         let label = store.typing_label(&g).unwrap();
         assert!(label.contains("and 2 others"));
         assert!(label.contains("recording…"));
@@ -1512,47 +1534,47 @@ mod tests {
         let path = dir.path().join("chats.db");
 
         let mut store = Store::default();
-        store.set_me(vec!["15550000000@s.whatsapp.net".into(), "me@lid".into()]);
+        store.set_me(vec![jid("15550000000@s.whatsapp.net"), jid("me@lid")]);
         store.set_profile("Me Name".into(), Some(PathBuf::from("/tmp/fake-avatar.jpg")));
-        store.add_aliases(vec![("friend@lid".into(), "15551112222@s.whatsapp.net".into())]);
+        store.add_aliases(vec![(jid("friend@lid"), jid("15551112222@s.whatsapp.net"))]);
         store.set_names(
             NameKind::Saved,
-            vec![("15551112222@s.whatsapp.net".into(), "Friend".into())],
+            vec![(jid("15551112222@s.whatsapp.net"), "Friend".into())],
         );
         store.toggle_quick_reaction("🎉");
 
-        let chat_id = "15551112222@s.whatsapp.net";
+        let chat_id = jid("15551112222@s.whatsapp.net");
         let mut m = msg("m1", "hello", 100, false);
-        m.sender_jid = Some("15551112222@s.whatsapp.net".into());
+        m.sender_jid = Some(jid("15551112222@s.whatsapp.net"));
         m.sender_name = Some("Friend".into());
         m.media = Some(media(MediaKind::Image));
         m.quote = Some(Quote {
-            id: "old".into(),
-            sender_jid: Some("15550000000@s.whatsapp.net".into()),
+            id: mid("old"),
+            sender_jid: Some(jid("15550000000@s.whatsapp.net")),
             text: "earlier".into(),
         });
-        m.reactions = vec![Reaction { sender: ME.into(), emoji: "👍".into() }];
+        m.reactions = vec![Reaction { sender: Reactor::Me, emoji: "👍".into() }];
         m.link = Some(LinkPreview {
             url: "https://example.com".into(),
             title: Some("Ex".into()),
             description: Some("desc".into()),
             thumbnail: None,
         });
-        store.add_local(chat_id, m);
+        store.add_local(&chat_id, m);
 
         let mut edited = msg("m2", "was", 200, true);
         edited.edited = true;
         edited.delivery = Delivery::Read;
-        store.add_local(chat_id, edited);
+        store.add_local(&chat_id, edited);
 
         let mut deleted = msg("m3", "", 300, false);
         deleted.deleted = true;
-        store.add_local(chat_id, deleted);
+        store.add_local(&chat_id, deleted);
 
-        let group = "120363@g.us";
-        store.add_local(group, msg("g1", "hi group", 150, false));
-        store.get_mut(group).unwrap().name = Some("Crew".into());
-        store.get_mut(group).unwrap().unread = 4;
+        let group = jid("120363@g.us");
+        store.add_local(&group, msg("g1", "hi group", 150, false));
+        store.get_mut(&group).unwrap().name = Some("Crew".into());
+        store.get_mut(&group).unwrap().unread = 4;
 
         store.persist_to(&path).unwrap();
         let loaded = Store::load_from(&path).unwrap();
@@ -1567,8 +1589,8 @@ mod tests {
             serde_json::to_value(&store.contacts).unwrap()
         );
         assert_eq!(loaded.chats.len(), store.chats.len());
-        for (jid, chat) in &store.chats {
-            let got = loaded.get(jid).unwrap();
+        for (id, chat) in &store.chats {
+            let got = loaded.get(id).unwrap();
             assert_eq!(got.name, chat.name);
             assert_eq!(got.push_name, chat.push_name);
             assert_eq!(got.unread, chat.unread);
@@ -1578,6 +1600,6 @@ mod tests {
             }
         }
         // Ephemeral typing must not persist.
-        assert!(loaded.get(chat_id).unwrap().typing.is_empty());
+        assert!(loaded.get(&chat_id).unwrap().typing.is_empty());
     }
 }

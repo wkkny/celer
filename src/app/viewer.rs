@@ -6,16 +6,17 @@ use chrono::TimeZone;
 use gpui::KeyDownEvent;
 
 use super::*;
+use crate::domain::model::{Jid, MessageId};
 
 pub(super) struct Viewer {
-    pub chat: String,
+    pub chat: Jid,
     /// Ids of every viewable message in the chat, oldest first.
-    pub items: Vec<String>,
+    pub items: Vec<MessageId>,
     pub index: usize,
 }
 
 impl Viewer {
-    pub fn current(&self) -> &str {
+    pub fn current(&self) -> &MessageId {
         &self.items[self.index]
     }
 }
@@ -25,23 +26,23 @@ fn viewable(kind: MediaKind) -> bool {
 }
 
 impl Wpui {
-    pub(super) fn is_viewable(&self, chat: &str, id: &str) -> bool {
+    pub(super) fn is_viewable(&self, chat: &Jid, id: &MessageId) -> bool {
         self.store
             .message(chat, id)
             .and_then(|m| m.media.as_ref())
             .is_some_and(|m| viewable(m.kind))
     }
 
-    pub(super) fn open_viewer(&mut self, chat: &str, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_viewer(&mut self, chat: &Jid, id: &MessageId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.store.get(chat) else { return };
-        let items: Vec<String> = c
+        let items: Vec<MessageId> = c
             .messages
             .iter()
             .filter(|m| m.media.as_ref().is_some_and(|m| viewable(m.kind)))
             .map(|m| m.id.clone())
             .collect();
         let Some(index) = items.iter().position(|i| i == id) else { return };
-        self.viewer = Some(Viewer { chat: chat.to_string(), items, index });
+        self.viewer = Some(Viewer { chat: chat.clone(), items, index });
         window.focus(&self.viewer_focus, cx);
         self.show_current(cx);
     }
@@ -67,7 +68,7 @@ impl Wpui {
     fn show_current(&mut self, cx: &mut Context<Self>) {
         self.playing.borrow_mut().take();
         let Some(v) = &self.viewer else { return };
-        let (chat, id) = (v.chat.clone(), v.current().to_string());
+        let (chat, id) = (v.chat.clone(), v.current().clone());
         let Some(media) = self.store.message(&chat, &id).and_then(|m| m.media.clone()) else { return };
         match media.file.as_ref().filter(|f| f.exists()) {
             Some(file) if matches!(media.kind, MediaKind::Video | MediaKind::Gif) => {
@@ -86,8 +87,8 @@ impl Wpui {
     }
 
     /// A download finished: if it's what the viewer shows, play it.
-    pub(super) fn viewer_media_ready(&mut self, chat: &str, id: &str, cx: &mut Context<Self>) {
-        if self.viewer.as_ref().is_some_and(|v| v.chat == chat && v.current() == id) {
+    pub(super) fn viewer_media_ready(&mut self, chat: &Jid, id: &MessageId, cx: &mut Context<Self>) {
+        if self.viewer.as_ref().is_some_and(|v| &v.chat == chat && v.current() == id) {
             self.show_current(cx);
         }
     }

@@ -1,6 +1,7 @@
 //! ⌘K quick switcher: one search over chats, groups, contacts and message text.
 
 use super::*;
+use crate::domain::model::{Jid, MessageId};
 use gpui_kit::component::input::{Escape, MoveDown, MoveUp};
 
 gpui::actions!(wpui, [OpenPalette]);
@@ -12,9 +13,9 @@ pub(super) struct Palette {
 
 #[derive(Clone)]
 pub(super) enum PaletteItem {
-    Chat { jid: String },
-    Contact { jid: String, name: String },
-    Message { chat: String, id: String, snippet: String, timestamp: i64 },
+    Chat { jid: Jid },
+    Contact { jid: Jid, name: String },
+    Message { chat: Jid, id: MessageId, snippet: String, timestamp: i64 },
     /// Apply a built-in color theme.
     Theme { id: String, name: String },
     /// Follow macOS light/dark.
@@ -67,7 +68,7 @@ impl Wpui {
         let mut results = Vec::new();
 
         // Chats and groups: recent first; everything when the query is empty.
-        let chats: Vec<String> = self
+        let chats: Vec<Jid> = self
             .store
             .sorted()
             .into_iter()
@@ -75,12 +76,12 @@ impl Wpui {
             .filter(|c| {
                 query.is_empty()
                     || c.display_name().to_lowercase().contains(&query)
-                    || (digits.len() >= 3 && c.jid.contains(&digits))
+                    || (digits.len() >= 3 && c.jid.as_str().contains(&digits))
             })
             .take(if query.is_empty() { 8 } else { 12 })
             .map(|c| c.jid.clone())
             .collect();
-        let known: HashSet<String> = chats.iter().cloned().collect();
+        let known: HashSet<Jid> = chats.iter().cloned().collect();
         results.extend(chats.into_iter().map(|jid| PaletteItem::Chat { jid }));
 
         if !query.is_empty() {
@@ -385,7 +386,7 @@ impl Wpui {
                 RowData {
                     title: chat.map(|c| c.display_name()).unwrap_or_default().into(),
                     subtitle: last.map(|m| first_line(&m.text).into()),
-                    trailing: Some(if jid.ends_with("@g.us") { "Group".into() } else { last.map(|m| data::list_time(m.timestamp)).unwrap_or_default().into() }),
+                    trailing: Some(if jid.is_group() { "Group".into() } else { last.map(|m| data::list_time(m.timestamp)).unwrap_or_default().into() }),
                     initials: chat.map(|c| c.initials()).unwrap_or_default().into(),
                     color: chat.map(chat_color).unwrap_or(theme::accent()),
                     avatar: chat.and_then(|c| c.avatar.clone()),
@@ -393,7 +394,7 @@ impl Wpui {
             }
             PaletteItem::Contact { jid, name } => RowData {
                 title: name.clone().into(),
-                subtitle: Some(format!("+{}", jid.split('@').next().unwrap_or_default()).into()),
+                subtitle: Some(format!("+{}", jid.user()).into()),
                 trailing: None,
                 initials: name.chars().filter(|c| c.is_alphanumeric()).take(1).collect::<String>().to_uppercase().into(),
                 color: sender_color(jid),
