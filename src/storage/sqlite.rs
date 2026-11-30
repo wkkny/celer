@@ -566,6 +566,7 @@ mod tests {
                 file_length: 12,
             }),
             unavailable: false,
+            waveform: None,
         }
     }
 

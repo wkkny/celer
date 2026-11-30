@@ -31,6 +31,7 @@ fn extract(message: &wa::Message, chat: &AppJid, id: &MessageId) -> Option<(Stri
         file: None,
         source: None,
         unavailable: false,
+        waveform: None,
     };
     let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
     let thumb = |bytes: &Option<Vec<u8>>| bytes.as_deref().and_then(|b| media::save_thumbnail(chat, id.as_str(), b));
@@ -81,6 +82,7 @@ fn extract(message: &wa::Message, chat: &AppJid, id: &MessageId) -> Option<(Stri
             mimetype: audio.mimetype.clone(),
             file_length: audio.file_length,
             seconds: audio.seconds,
+            waveform: audio.waveform.clone().filter(|w| !w.is_empty()),
             source: source(&audio.direct_path, &audio.media_key, &audio.file_sha256, &audio.file_enc_sha256, audio.file_length),
             ..base(kind)
         }

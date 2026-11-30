@@ -117,7 +117,9 @@ pub struct Media {
     pub source: Option<MediaSource>,
     /// The CDN no longer has it (old media expires).
     #[serde(default)]
-    pub unavailable: bool,
+    pub unavailable: bool,    /// Voice notes: WhatsApp's waveform, about 64 loudness samples (0–100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

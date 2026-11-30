@@ -399,6 +399,7 @@ impl Session {
                                     file: Some(file.path.clone()),
                                     source: None,
                                     unavailable: false,
+                                    waveform: None,
                                 }),
                                 quote: this_quote.as_ref().map(|q| Quote {
                                     id: q.id.clone(),

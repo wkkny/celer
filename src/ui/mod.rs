@@ -1816,6 +1816,38 @@ fn notify_prefs(settings: &crate::ui::settings::Settings) -> NotifyPrefs {
     }
 }
 
+/// How many bars a voice note's waveform is drawn with.
+const WAVE_BARS: usize = 40;
+
+/// Bar heights (0.15..=1) for a voice note: WhatsApp's own waveform when the
+/// message carried one, resampled to `WAVE_BARS`; otherwise a stand-in shape
+/// that stays the same for the same note.
+fn waveform_bars(media: &Media) -> Vec<f32> {
+    match media.waveform.as_deref().filter(|w| !w.is_empty()) {
+        Some(samples) => {
+            let peak = samples.iter().copied().max().unwrap_or(1).max(1) as f32;
+            (0..WAVE_BARS)
+                .map(|i| {
+                    let from = i * samples.len() / WAVE_BARS;
+                    let to = ((i + 1) * samples.len() / WAVE_BARS).max(from + 1).min(samples.len());
+                    let chunk = &samples[from.min(samples.len() - 1)..to];
+                    let avg = chunk.iter().map(|&v| v as f32).sum::<f32>() / chunk.len() as f32;
+                    (avg / peak).clamp(0.15, 1.)
+                })
+                .collect()
+        }
+        None => {
+            let seed = media.file_length.unwrap_or(0) as f32 * 0.001 + media.seconds.unwrap_or(0) as f32;
+            (0..WAVE_BARS)
+                .map(|i| {
+                    let x = i as f32 + seed;
+                    (0.3 + 0.35 * (x * 0.9).sin().abs() + 0.3 * (x * 0.37 + 1.3).sin().abs()).clamp(0.15, 1.)
+                })
+                .collect()
+        }
+    }
+}
+
 /// A media caption, unless it only repeats the file name (WhatsApp fills
 /// documents' captions with their name), which the card already shows.
 fn caption_worth_showing(media: &Media) -> Option<String> {
@@ -2210,6 +2242,8 @@ struct MediaRow {
     detail: Option<SharedString>,
     /// Caption shown under visual media (the bubble text otherwise).
     caption: Option<SharedString>,
+    /// Voice notes and audio: bar heights (0..=1) for the waveform.
+    waveform: Vec<f32>,
 }
 
 impl MediaRow {
@@ -2257,6 +2291,7 @@ impl MediaRow {
             title: media.file_name.clone().map(Into::into),
             detail: detail.filter(|d| !d.is_empty()).map(Into::into),
             caption: caption_worth_showing(media).map(Into::into),
+            waveform: if matches!(media.kind, MediaKind::Voice | MediaKind::Audio) { waveform_bars(media) } else { Vec::new() },
         }
     }
 
@@ -2534,6 +2569,10 @@ fn message_row_inner(
                     })
             });
 
+            // Voice notes without a caption carry the time in their own card row.
+            let voice_inline_meta = media
+                .as_ref()
+                .is_some_and(|m| matches!(m.kind, MediaKind::Voice | MediaKind::Audio) && m.caption.is_none());
             let bubble: AnyElement = match media {
                 // Stickers float on the wallpaper, no bubble.
                 Some(m) if m.kind == MediaKind::Sticker => div()
@@ -2627,12 +2666,17 @@ fn message_row_inner(
                             .id(SharedString::from(format!("m-{id}")))
                             .cursor_pointer()
                             .on_click(activate)
-                            .child(media_card(m, from_me, {
-                                // This message's player, if it's the one loaded.
-                                let voice = &players.voice;
-                                let active = voice.borrow().as_ref().is_some_and(|v| v.chat == *chat && v.id == *id);
-                                active.then(|| (voice.clone(), players.voice_speed.clone()))
-                            })),
+                            .child(media_card(
+                                m,
+                                from_me,
+                                {
+                                    // This message's player, if it's the one loaded.
+                                    let voice = &players.voice;
+                                    let active = voice.borrow().as_ref().is_some_and(|v| v.chat == *chat && v.id == *id);
+                                    active.then(|| (voice.clone(), players.voice_speed.clone()))
+                                },
+                                voice_inline_meta.then(|| CardMeta { time: time.clone(), edited: *edited, delivery: *delivery }),
+                            )),
                     )
                     .when_some(m.caption.clone(), |el, caption| {
                         el.child(
@@ -2644,14 +2688,16 @@ fn message_row_inner(
                                 .child(rich_text(id, &caption, &text::find_links(&caption), from_me)),
                         )
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .px(px(7.))
-                            .pt(px(3.))
-                            .child(bubble_meta(time, *edited, from_me, *delivery, false)),
-                    )
+                    .when(!voice_inline_meta, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .px(px(7.))
+                                .pt(px(3.))
+                                .child(bubble_meta(time, *edited, from_me, *delivery, false)),
+                        )
+                    })
                     .into_any_element(),
                 None => shape(div())
                     .flex()
@@ -3034,9 +3080,18 @@ type VoiceControls = (Rc<RefCell<Option<VoicePlaying>>>, Rc<Cell<f32>>);
 /// Voice notes, audio files and documents: an icon, a title and a status.
 /// `voice`: this message's audio player and the session speed, when it's the
 /// one loaded; the card then shows play/pause, a seekable bar, speed and time.
-fn media_card(m: &MediaRow, on_accent: bool, voice: Option<VoiceControls>) -> AnyElement {
+/// The bubble's time / ticks, drawn inside voice cards (other media show
+/// them on their own row).
+#[derive(Clone)]
+struct CardMeta {
+    time: SharedString,
+    edited: bool,
+    delivery: Delivery,
+}
+
+fn media_card(m: &MediaRow, on_accent: bool, voice: Option<VoiceControls>, meta: Option<CardMeta>) -> AnyElement {
     use gpui::AnimationExt;
-    let Some((voice, speed)) = voice else { return media_card_at(m, on_accent, None).into_any_element() };
+    let Some((voice, speed)) = voice else { return media_card_at(m, on_accent, None, meta) };
     let m = m.clone();
     // Re-render the card from the player's state a few times a second.
     div()
@@ -3053,7 +3108,7 @@ fn media_card(m: &MediaRow, on_accent: bool, voice: Option<VoiceControls>) -> An
                     voice_speed: speed.clone(),
                 }
             });
-            el.child(media_card_at(&m, on_accent, state))
+            el.child(media_card_at(&m, on_accent, state, meta.clone()))
         })
         .into_any_element()
 }
@@ -3075,7 +3130,10 @@ fn clock(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn media_card_at(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>) -> impl IntoElement {
+fn media_card_at(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>, meta: Option<CardMeta>) -> AnyElement {
+    if matches!(m.kind, MediaKind::Voice | MediaKind::Audio) {
+        return voice_card(m, on_accent, voice, meta);
+    }
     // Inside our own (green) bubbles everything goes light.
     let (title_color, detail_color, edge) = if on_accent {
         (rgb(0xffffff), rgba(0xffffff_cc), rgba(0xffffff_66))
@@ -3192,6 +3250,101 @@ fn media_card_at(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>) -> im
                     .child(icon(action, px(16.)).text_color(detail_color)),
             )
         })
+        .into_any_element()
+}
+
+/// A voice note or audio file: play button and waveform, then the time on
+/// the left and the speed and timestamp on the right. While loaded, the
+/// waveform is the seek control (click or drag) and played bars fill in.
+fn voice_card(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>, meta: Option<CardMeta>) -> AnyElement {
+    let (track, fill, dim) = if on_accent {
+        (rgba(0xffffff_59), rgb(0xffffff), rgba(0xffffff_cc))
+    } else {
+        (theme::divider(), theme::accent(), theme::text_secondary())
+    };
+    let (button_bg, chip_bg) = if on_accent { (rgba(0xffffff_33), rgba(0xffffff_33)) } else { (theme::accent(), theme::divider()) };
+    let chip_fg = if on_accent { rgb(0xffffff) } else { theme::text_primary() };
+    let button_icon = match &voice {
+        Some(v) if v.playing => Icon::Pause,
+        Some(_) => Icon::Play,
+        None if m.unavailable => Icon::Alert,
+        None if m.downloading => Icon::Loader,
+        None if !m.downloaded => Icon::Download,
+        None => Icon::Play,
+    };
+    let progress = voice.as_ref().map_or(0., |v| v.progress);
+    let played = (progress * m.waveform.len() as f32).round() as usize;
+    let bars = div().flex().items_center().justify_between().h(px(28.)).w_full().children(m.waveform.iter().enumerate().map(|(i, h)| {
+        div()
+            .w(px(3.))
+            .h(px((28. * h).max(4.)))
+            .rounded_full()
+            .bg(if voice.is_some() && i < played { fill } else { track })
+    }));
+    let wave: AnyElement = match &voice {
+        Some(v) => {
+            let player = v.player.clone();
+            seek::seek_area("voice-seek", bars, move |fraction, _, _| {
+                if let Some(playing) = player.borrow().as_ref() {
+                    playing.player.seek(fraction);
+                }
+            })
+            .into_any_element()
+        }
+        None => bars.into_any_element(),
+    };
+    let time = match &voice {
+        Some(v) => clock(v.at),
+        None if m.unavailable => "No longer available".to_string(),
+        None => m.duration.clone().map(|d| d.to_string()).unwrap_or_default(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .w(px(280.))
+        .px(px(4.))
+        .pt(px(2.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(34.))
+                        .rounded_full()
+                        .bg(button_bg)
+                        .child(icon(button_icon, px(16.)).text_color(rgb(0xffffff))),
+                )
+                .child(div().flex_1().min_w_0().child(wave)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl(px(44.))
+                .mt(px(2.))
+                .child(div().text_xs().text_color(dim).child(time))
+                .child(div().flex_1())
+                .when_some(voice, |el, v| {
+                    let player = v.player.clone();
+                    let voice_speed = v.voice_speed.clone();
+                    el.child(seek::speed_chip("voice-speed", v.speed, chip_fg, chip_bg, move |_, _| {
+                        let next = seek::next_speed(voice_speed.get());
+                        voice_speed.set(next);
+                        if let Some(playing) = player.borrow().as_ref() {
+                            playing.player.set_speed(next);
+                        }
+                    }))
+                })
+                .when_some(meta, |el, meta| el.child(bubble_meta(&meta.time, meta.edited, on_accent, meta.delivery, false))),
+        )
+        .into_any_element()
 }
 
 fn media_icon(kind: MediaKind) -> Icon {
@@ -3323,7 +3476,29 @@ mod tests {
             file: None,
             source: None,
             unavailable: false,
+            waveform: None,
         }
+    }
+
+    #[test]
+    fn waveform_uses_whatsapps_samples_when_present() {
+        let mut note = document("note.ogg", "");
+        note.kind = MediaKind::Voice;
+        note.waveform = Some((0..64).map(|i| if i < 32 { 10 } else { 100 }).collect());
+        let bars = waveform_bars(&note);
+        assert_eq!(bars.len(), WAVE_BARS);
+        // Quiet first half, loud second half.
+        assert!(bars[0] < 0.2 && bars[WAVE_BARS - 1] > 0.9);
+    }
+
+    #[test]
+    fn waveform_stand_in_is_stable_and_in_range() {
+        let mut note = document("note.ogg", "");
+        note.kind = MediaKind::Voice;
+        note.seconds = Some(7);
+        let bars = waveform_bars(&note);
+        assert_eq!(bars, waveform_bars(&note));
+        assert!(bars.iter().all(|h| (0.15..=1.).contains(h)));
     }
 
     #[test]

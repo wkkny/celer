@@ -87,6 +87,7 @@ fn media(kind: MediaKind) -> Media {
             file_length: 12,
         }),
         unavailable: false,
+        waveform: None,
     }
 }
 

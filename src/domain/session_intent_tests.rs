@@ -596,6 +596,7 @@ fn send_saved_sticker_and_gif() {
         file: Some(PathBuf::from("/tmp/s.webp")),
         source: None,
         unavailable: false,
+        waveform: None,
     };
     let effects = s.act(
         Intent::SendSaved { chat: jid(CHAT), media: sticker.clone() },
@@ -737,6 +738,7 @@ fn delete_here_incoming_with_media_file_removes_and_wa() {
         file: Some(path.clone()),
         source: None,
         unavailable: false,
+        waveform: None,
     });
     store.add_local(&jid(CHAT), m);
     let mut s = session(store);
@@ -784,6 +786,7 @@ fn delete_for_everyone_emits_remove_file_for_media_and_thumbnail_before_save() {
         file: Some(file.clone()),
         source: None,
         unavailable: false,
+        waveform: None,
     });
     store.add_local(&jid(CHAT), m);
     let mut s = session(store);

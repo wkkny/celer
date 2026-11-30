@@ -27,6 +27,43 @@ fn fraction_at(x: f32, left: f32, width: f32) -> f32 {
     if width <= 0. { 0. } else { ((x - left) / width).clamp(0., 1.) }
 }
 
+/// Makes `content` (e.g. a waveform) a seek control: clicking or dragging
+/// across it calls `on_seek` with the fraction along its width.
+pub(super) fn seek_area(
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    on_seek: impl Fn(f32, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+    let on_seek = Rc::new(on_seek);
+    let at = {
+        let bounds = bounds.clone();
+        move |x: Pixels| bounds.get().map(|b| fraction_at(f32::from(x), f32::from(b.origin.x), f32::from(b.size.width)))
+    };
+    let (down_at, move_at) = (at.clone(), at);
+    let (down_seek, move_seek) = (on_seek.clone(), on_seek);
+    div()
+        .id(id)
+        .relative()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+            cx.stop_propagation();
+            if let Some(f) = down_at(e.position.x) {
+                down_seek(f, window, cx);
+            }
+        })
+        .on_mouse_move(move |e, window, cx| {
+            if e.pressed_button == Some(MouseButton::Left)
+                && let Some(f) = move_at(e.position.x)
+            {
+                move_seek(f, window, cx);
+            }
+        })
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(content)
+        .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+}
+
 /// A progress bar you can click or drag along to seek. `progress` is 0..=1;
 /// `on_seek` gets the chosen fraction. The hit area is taller than the
 /// visible track so it's easy to grab.
