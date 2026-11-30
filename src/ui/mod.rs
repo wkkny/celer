@@ -1631,8 +1631,6 @@ impl Celer {
             .justify_center()
             .gap_3()
             .bg(theme::panel_header_bg())
-            .border_b(px(6.))
-            .border_color(theme::accent())
             .child(
                 div()
                     .flex()
