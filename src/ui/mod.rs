@@ -129,6 +129,8 @@ pub struct Celer {
     saver: Saver,
     /// Where app updates stand (see `updates`).
     update: updates::UpdateState,
+    /// The most recent chat has been opened once this launch (see `render`).
+    opened_recent: bool,
     /// "Log out" was clicked once and is waiting for a confirming click.
     confirm_logout: bool,
     /// Sleeps until the session's next deadline, then ticks it.
@@ -296,6 +298,7 @@ impl Celer {
             save_pending: false,
             saver,
             update: updates::UpdateState::default(),
+            opened_recent: false,
             confirm_logout: false,
             wake: None,
             _events: events_task,
@@ -1680,8 +1683,27 @@ impl Render for Celer {
             .text_color(theme::text_primary())
             .bg(theme::sidebar_bg());
 
+        // Once per launch, open the most recent chat (as soon as there is one).
+        let mut opening = false;
+        if matches!(self.session.link, Link::Linked)
+            && !self.opened_recent
+            && self.selected.is_none()
+            && let Some(jid) = self.chat_rows.first().map(|row| row.jid.clone())
+        {
+            self.opened_recent = true;
+            opening = true;
+            // After this frame: opening a chat changes state render is reading.
+            cx.defer_in(window, move |this, window, cx| {
+                // The docked switcher may be up (chats arrived after linking).
+                if this.palette().is_some() {
+                    this.set_overlay(None);
+                }
+                this.open_chat(jid, window, cx);
+            });
+        }
+
         // No chat open: the switcher takes the empty space, ready to type in.
-        if matches!(self.session.link, Link::Linked) && !self.showing_chat() && self.overlay.is_none() {
+        if matches!(self.session.link, Link::Linked) && !opening && !self.showing_chat() && self.overlay.is_none() {
             self.open_home_palette(window, cx);
         }
 
