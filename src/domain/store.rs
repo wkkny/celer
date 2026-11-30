@@ -186,13 +186,6 @@ impl Store {
         }
     }
 
-    /// (chats with messages, total messages) — for the sync progress screen.
-    pub fn stats(&self) -> (usize, usize) {
-        let chats = self.chats.values().filter(|c| !c.messages.is_empty()).count();
-        let messages = self.chats.values().map(|c| c.messages.len()).sum();
-        (chats, messages)
-    }
-
     /// People to start a chat with or add to a group: everyone with a name and
     /// a phone number, best names first, filtered by `query`.
     pub fn contact_list(&self, query: &str) -> Vec<(Jid, String)> {

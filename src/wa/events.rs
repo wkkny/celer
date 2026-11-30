@@ -15,7 +15,7 @@ use super::{GroupInfo, GroupMember, NameKind, WaEvent, media, parse};
 
 pub(super) async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEvent>) {
     let out = match event {
-        Event::PairingQrCode(qr) => Some(WaEvent::Qr(qr.code.clone())),
+        Event::PairingQrCode(qr) => Some(WaEvent::Qr { code: qr.code.clone(), valid_for: qr.timeout }),
         Event::PairSuccess(_) => Some(WaEvent::Paired),
         Event::Connected(_) => {
             spawn_group_names(Arc::clone(client), events.clone());

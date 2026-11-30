@@ -4,14 +4,16 @@
 //! knowing about whatsapp-rust.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::ids::{Jid as AppJid, MessageId, Reactor};
 use super::model::{Delivery, HistoryChat, Media, MediaKind, MediaSource, NameKind, WaMessage};
 
 #[derive(Debug)]
 pub enum WaEvent {
-    /// A pairing QR payload to render; refreshes every ~20-60 s until scanned.
-    Qr(String),
+    /// A pairing QR payload to render, valid for `valid_for` before the
+    /// next one replaces it (about 60 s for the first, 20 s after).
+    Qr { code: String, valid_for: Duration },
     Paired,
     Connected,
     /// Our own JIDs (phone number, private id), to recognise ourselves.

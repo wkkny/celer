@@ -23,6 +23,7 @@ pub(crate) mod video;
 
 mod format;
 mod layers;
+mod link;
 mod updates;
 mod links;
 mod palette;
@@ -44,7 +45,7 @@ use crate::domain::text;
 use crate::storage::paths;
 use crate::storage;
 use crate::domain::session::{
-    Connection, ConversationRevision, Ctx, Effect, Intent, Link, NotifyPrefs, OutgoingFile, Session, SyncProgress,
+    Connection, ConversationRevision, Ctx, Effect, Intent, Link, NotifyPrefs, OutgoingFile, Session,
 };
 use crate::domain::model::{Chat, Delivery, Jid, Media, MediaKind, MessageId, Reactor};
 use icons::{Icon, icon};
@@ -901,207 +902,6 @@ impl Celer {
 
     // ----------------------------------------------------------- onboarding
 
-    fn render_onboarding(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (step, body): (usize, AnyElement) = match &self.session.link {
-            Link::Syncing(sync) => (2, self.render_sync_step(sync, cx).into_any_element()),
-            _ => (1, self.render_qr_step().into_any_element()),
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_6()
-            .bg(theme::panel_header_bg())
-            .child(stepper(step))
-            .child(
-                div()
-                    .w(px(860.))
-                    .min_h(px(420.))
-                    .flex()
-                    .items_center()
-                    .p(px(48.))
-                    .rounded_xl()
-                    .bg(theme::surface())
-                    .shadow_md()
-                    .child(body),
-            )
-            .child(
-                div()
-                    .max_w(px(620.))
-                    .text_xs()
-                    .text_center()
-                    .text_color(theme::text_secondary())
-                    .child(
-                        "Celer is an unofficial client. Linking it may break WhatsApp's terms \
-                         of service, and accounts that use unofficial clients can be banned.",
-                    ),
-            )
-    }
-
-    fn render_qr_step(&self) -> impl IntoElement {
-        let qr: AnyElement = match &self.session.link {
-            Link::Qr { modules, width } => {
-                // Fit the code in ~300px whatever its version (module count).
-                let cell = px((300. / *width as f32).floor().max(3.));
-                div()
-                    .flex_none()
-                    .p_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme::divider())
-                    .bg(theme::surface())
-                    .children(modules.chunks(*width).map(|row| {
-                        div().flex().children(row.iter().map(|dark| {
-                            div().size(cell).when(*dark, |el| el.bg(theme::text_primary()))
-                        }))
-                    }))
-                    .into_any_element()
-            }
-            _ => div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(300.))
-                .rounded_lg()
-                .bg(theme::panel_header_bg())
-                .text_sm()
-                .text_color(theme::text_secondary())
-                .child("Generating QR code…")
-                .into_any_element(),
-        };
-
-        let instruction = |n: &'static str, text: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .text_color(theme::text_primary())
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(24.))
-                        .rounded_full()
-                        .bg(theme::panel_header_bg())
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(n),
-                )
-                .child(text)
-        };
-
-        div()
-            .flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(px(48.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_size(px(28.))
-                            .text_color(theme::text_primary())
-                            .child("Link Celer to your WhatsApp"),
-                    )
-                    .child(instruction("1", "Open WhatsApp on your phone"))
-                    .child(instruction("2", "Go to Settings → Linked devices"))
-                    .child(instruction("3", "Tap Link a device"))
-                    .child(instruction("4", "Point your phone at this QR code"))
-                    .child(
-                        div()
-                            .pt_2()
-                            .max_w(px(360.))
-                            .text_sm()
-                            .text_color(theme::text_secondary())
-                            .child(
-                                "Your recent chats are copied to this computer once, right \
-                                 after linking. The code refreshes on its own.",
-                            ),
-                    ),
-            )
-            .child(qr)
-    }
-
-    fn render_sync_step(&self, sync: &SyncProgress, cx: &mut Context<Self>) -> impl IntoElement {
-        let (chats, messages) = self.session.store.stats();
-        // WhatsApp only sometimes reports progress; otherwise ease towards 90%
-        // so the bar shows activity without claiming to be done.
-        let fraction = match sync.percent {
-            Some(p) => p.min(100) as f32 / 100.,
-            None => 0.9 * (1. - (-sync.started.elapsed().as_secs_f32() / 20.).exp()),
-        };
-        let detail = if sync.last_chunk.is_none() {
-            "Waiting for your phone to send your chats…".to_string()
-        } else {
-            format!(
-                "{chats} {} · {messages} {} so far",
-                if chats == 1 { "chat" } else { "chats" },
-                if messages == 1 { "message" } else { "messages" },
-            )
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .items_center()
-            .gap_4()
-            .child(
-                div()
-                    .text_size(px(28.))
-                    .text_color(theme::text_primary())
-                    .child("Loading your chats"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme::text_secondary())
-                    .child("Keep WhatsApp open on your phone. This usually takes under a minute."),
-            )
-            .child(
-                div()
-                    .mt_4()
-                    .w(px(420.))
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(theme::panel_header_bg())
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(fraction.max(0.02)))
-                            .rounded_full()
-                            .bg(theme::accent()),
-                    ),
-            )
-            .child(div().text_sm().text_color(theme::text_primary()).child(detail))
-            .child(
-                div()
-                    .id("skip-sync")
-                    .mt_4()
-                    .px_4()
-                    .py_2()
-                    .rounded_full()
-                    .text_sm()
-                    .cursor_pointer()
-                    .text_color(theme::accent_dark())
-                    .hover(|s| s.bg(theme::panel_header_bg()))
-                    .child("Open chats now")
-                    .on_click(cx.listener(|this, _, _, cx| this.finish_sync(cx))),
-            )
-    }
-
     // -------------------------------------------------------------- sidebar
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1918,7 +1718,8 @@ impl Render for Celer {
             .bg(theme::sidebar_bg());
 
         if !matches!(self.session.link, Link::Linked) {
-            return root.child(self.render_onboarding(cx));
+            // The update pill too: people sit on this screen until they link.
+            return root.child(self.render_onboarding(cx)).children(self.render_update_banner(cx));
         }
 
         let main: AnyElement = match self.selected.as_ref().and_then(|jid| self.session.store.get(jid)) {
@@ -3356,37 +3157,3 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Celer>) -> AnyElemen
         .into_any_element()
 }
 
-/// "1 Link your phone — 2 Load your chats — 3 Start chatting" with the
-/// current step highlighted and finished steps ticked.
-fn stepper(current: usize) -> impl IntoElement {
-    let steps = ["Link your phone", "Load your chats", "Start chatting"];
-    div().flex().items_center().gap_3().children(steps.iter().enumerate().map(|(i, label)| {
-        let n = i + 1;
-        let done = n < current;
-        let active = n == current;
-        let badge = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(22.))
-            .rounded_full()
-            .text_xs()
-            .font_weight(FontWeight::BOLD)
-            .when(done || active, |el| el.bg(theme::accent()).text_color(rgb(0xffffff)))
-            .when(!(done || active), |el| el.bg(theme::divider()).text_color(theme::text_secondary()))
-            .child(if done { "✓".to_string() } else { n.to_string() });
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(i > 0, |el| el.child(div().w(px(32.)).h(px(1.)).bg(theme::divider())))
-            .child(badge)
-            .child(
-                div()
-                    .text_sm()
-                    .when(active, |el| el.text_color(theme::text_primary()).font_weight(FontWeight::MEDIUM))
-                    .when(!active, |el| el.text_color(theme::text_secondary()))
-                    .child(*label),
-            )
-    }))
-}

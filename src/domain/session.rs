@@ -49,8 +49,9 @@ pub const NOTIFY_FRESH_SECS: i64 = 120;
 pub enum Link {
     /// Waiting for the client to either connect or ask for a QR scan.
     Starting,
-    /// Not linked: show this QR code (dark modules, row-major) to scan.
-    Qr { modules: Vec<bool>, width: usize },
+    /// Not linked: show this QR code (dark modules, row-major) to scan,
+    /// until `expires`, when WhatsApp sends the next one.
+    Qr { modules: Vec<bool>, width: usize, expires: Instant },
     /// Just linked: WhatsApp is sending chat history.
     Syncing(SyncProgress),
     Linked,
@@ -600,14 +601,14 @@ impl Session {
         let mut effects = Vec::new();
 
         match event {
-            WaEvent::Qr(code) => {
+            WaEvent::Qr { code, valid_for } => {
                 if let Ok(qr) = qrcode::QrCode::new(code.as_bytes()) {
                     let modules = qr
                         .to_colors()
                         .into_iter()
                         .map(|c| c == qrcode::Color::Dark)
                         .collect();
-                    self.link = Link::Qr { modules, width: qr.width() };
+                    self.link = Link::Qr { modules, width: qr.width(), expires: ctx.at + valid_for };
                 }
             }
             WaEvent::Paired => {
