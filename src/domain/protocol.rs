@@ -75,7 +75,8 @@ pub enum WaEvent {
 
 #[derive(Debug, PartialEq)]
 pub enum WaCommand {
-    Send { chat: AppJid, local_id: MessageId, text: String, quote: Option<QuoteTarget> },
+    /// `mentions`: JIDs written in `text` as `@<user part>`, in the chat's addressing.
+    Send { chat: AppJid, local_id: MessageId, text: String, quote: Option<QuoteTarget>, mentions: Vec<AppJid> },
     /// Send a GIF or sticker we already have (from any chat).
     SendSaved { chat: AppJid, local_id: MessageId, media: Media },
     /// Delete a message only on our devices (synced to the phone).
@@ -89,6 +90,8 @@ pub enum WaCommand {
         path: PathBuf,
         caption: Option<String>,
         quote: Option<QuoteTarget>,
+        /// People the caption mentions, as for [`WaCommand::Send`].
+        mentions: Vec<AppJid>,
     },
     /// Is this phone number (digits only, with country code) on WhatsApp?
     CheckNumber(String),

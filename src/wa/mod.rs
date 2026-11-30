@@ -8,6 +8,7 @@
 
 mod events;
 mod media;
+mod mention;
 mod parse;
 
 use std::path::PathBuf;
@@ -144,11 +145,11 @@ async fn run_session(events: Sender<WaEvent>, commands: Receiver<WaCommand>) -> 
 
 async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<WaEvent>) {
     match command {
-        WaCommand::Send { chat, local_id, text, quote } => {
+        WaCommand::Send { chat, local_id, text, quote, mentions } => {
             let result = match chat.as_str().parse::<Jid>() {
                 Ok(jid) => {
-                    let message = match &quote {
-                        Some(q) => wa::Message::text_with_context(text, parse::quote_context(client, &jid, q)),
+                    let message = match mention::send_context(client, &jid, quote.as_ref(), &mentions) {
+                        Some(ctx) => wa::Message::text_with_context(text, ctx),
                         None => wa::Message::text(text),
                     };
                     client.send_message(jid, message).await.map_err(|e| e.to_string())
@@ -165,8 +166,9 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
             let path = media::download(client, kind, source, dest).await;
             let _ = events.send(WaEvent::MediaDownloaded { chat, id, path }).await;
         }
-        WaCommand::SendMedia { chat, local_id, path, caption, quote } => {
-            let result = media::send_media(client, &chat, &path, caption, quote.as_ref()).await;
+        WaCommand::SendMedia { chat, local_id, path, caption, quote, mentions } => {
+            let result =
+                media::send_media(client, &chat, &path, caption, quote.as_ref(), &mentions).await;
             let event = match result {
                 Ok(id) => WaEvent::Sent { chat, local_id, id },
                 Err(error) => WaEvent::SendFailed { chat, local_id, error },

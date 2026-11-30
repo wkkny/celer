@@ -1,6 +1,6 @@
 //! In-memory chat store: every chat and message Celer has seen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,32 @@ fn better_name(existing: Option<String>, other: Option<String>) -> Option<String
         (_, Some(o)) if is_real_name(o) => other,
         _ => existing.or(other),
     }
+}
+
+fn is_mention_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_mention_boundary(after: &str) -> bool {
+    after.chars().next().is_none_or(|c| !is_mention_word_char(c))
+}
+
+/// Byte length of `needle` as a case-insensitive prefix of `haystack`, if any.
+fn prefix_len_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let mut chars = haystack.char_indices();
+    let mut end = 0;
+    for nc in needle.chars() {
+        let (pos, hc) = chars.next()?;
+        if !eq_ignore_case(nc, hc) {
+            return None;
+        }
+        end = pos + hc.len_utf8();
+    }
+    Some(end)
+}
+
+fn eq_ignore_case(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
 }
 
 impl Store {
@@ -491,6 +517,164 @@ impl Store {
         }
     }
 
+    /// The name to show for an `@mention` of `jid`: our own name for us,
+    /// otherwise the sender label without its `~ ` push-name marker.
+    pub fn mention_name(&self, jid: &Jid) -> String {
+        if self.is_me(jid) {
+            return self.me_name.clone().filter(|n| is_real_name(n)).unwrap_or_else(|| "You".into());
+        }
+        let name = self.sender_name(jid, None).name;
+        match name.strip_prefix("~ ") {
+            Some(push) => push.to_string(),
+            None if name == "Unknown member" => format!("+{}", jid.user()),
+            None => name,
+        }
+    }
+
+    /// True when any of the last `chat.unread` incoming messages mentions us.
+    pub fn has_unread_mention(&self, chat: &Chat) -> bool {
+        chat.messages
+            .iter()
+            .rev()
+            .filter(|m| !m.from_me)
+            .take(chat.unread)
+            .any(|m| m.mentions.iter().any(|j| self.is_me(j)))
+    }
+
+    /// In groups, the JID WhatsApp expects for mentions / participants: the
+    /// person's `@lid` when we know one, otherwise their phone JID.
+    pub fn group_address(&self, jid: &Jid) -> Jid {
+        let canon = self.canonical(jid);
+        if canon.is_lid() {
+            return canon;
+        }
+        self.aliases
+            .iter()
+            .find(|(_, pn)| *pn == &canon)
+            .map(|(lid, _)| lid.clone())
+            .unwrap_or(canon)
+    }
+
+    /// People we can `@mention` in `chat`: distinct `sender_jid`s and mention
+    /// JIDs from its messages, minus ourselves. Deduped by canonical JID.
+    pub fn known_mention_targets(&self, chat: &Chat) -> Vec<Jid> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push = |j: &Jid| {
+            if self.is_me(j) {
+                return;
+            }
+            let key = self.canonical(j);
+            if seen.insert(key) {
+                out.push(j.clone());
+            }
+        };
+        for m in &chat.messages {
+            if let Some(s) = &m.sender_jid {
+                push(s);
+            }
+            for j in &m.mentions {
+                push(j);
+            }
+        }
+        out
+    }
+
+    /// Encode outgoing `@Name` / `@digits` mentions in a **group** message.
+    ///
+    /// Replaces each matched token with `@<user part>` of the person's group
+    /// address (lid preferred) and returns those JIDs. In 1:1 chats the text
+    /// is unchanged and `mentions` is empty.
+    ///
+    /// `explicit` (e.g. from a future composer picker) are the only candidates
+    /// when non-empty, so they need not appear in chat history. Otherwise
+    /// candidates come from [`Self::known_mention_targets`].
+    pub fn encode_mentions(&self, chat: &Chat, text: &str, explicit: &[Jid]) -> (String, Vec<Jid>) {
+        if !chat.is_group() {
+            return (text.to_string(), Vec::new());
+        }
+        let raw: Vec<Jid> = if explicit.is_empty() {
+            self.known_mention_targets(chat)
+        } else {
+            explicit.iter().filter(|j| !self.is_me(j)).cloned().collect()
+        };
+        if raw.is_empty() {
+            return (text.to_string(), Vec::new());
+        }
+
+        // Address once; keep (addressed_jid, display_name) for matching.
+        let mut candidates: Vec<(Jid, String)> = raw
+            .iter()
+            .map(|j| {
+                let addr = self.group_address(j);
+                let name = self.mention_name(j);
+                (addr, name)
+            })
+            .collect();
+        // Longest name first so "Anna" wins over "Ann".
+        candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.1.cmp(&b.1)));
+
+        let mut out = String::with_capacity(text.len());
+        let mut mentions = Vec::new();
+        let mut mentioned = HashSet::new();
+        let mut rest = text;
+        while let Some(at) = rest.find('@') {
+            let before = &rest[..at];
+            // `@` must start a token (start of text or after a non-word char).
+            let token_ok = before
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_mention_word_char(c));
+            out.push_str(before);
+            let after = &rest[at + 1..];
+            if !token_ok {
+                out.push('@');
+                rest = after;
+                continue;
+            }
+
+            let mut matched: Option<(usize, Jid)> = None;
+            for (addr, name) in &candidates {
+                if name.is_empty() {
+                    continue;
+                }
+                if let Some(n) = prefix_len_ignore_case(after, name)
+                    && is_mention_boundary(&after[n..])
+                {
+                    matched = Some((n, addr.clone()));
+                    break;
+                }
+            }
+            if matched.is_none() {
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && is_mention_boundary(&after[digits.len()..]) {
+                    matched = candidates.iter().find_map(|(addr, _)| {
+                        let phone = self.canonical(addr);
+                        let phone_user = phone.user();
+                        (addr.user() == digits || phone_user == digits).then(|| (digits.len(), addr.clone()))
+                    });
+                }
+            }
+
+            match matched {
+                Some((n, addr)) => {
+                    out.push('@');
+                    out.push_str(addr.user());
+                    if mentioned.insert(addr.clone()) {
+                        mentions.push(addr);
+                    }
+                    rest = &after[n..];
+                }
+                None => {
+                    out.push('@');
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        (out, mentions)
+    }
+
     pub fn set_names(&mut self, kind: NameKind, names: Vec<(Jid, String)>) {
         if names.is_empty() {
             return;
@@ -749,6 +933,7 @@ mod tests {
             sender_jid: None,
             media: None,
             quote: None,
+            mentions: Vec::new(),
             reactions: Vec::new(),
             link: None,
             deleted: false,
@@ -769,6 +954,7 @@ mod tests {
             sender_alias: None,
             media: None,
             quote: None,
+            mentions: Vec::new(),
             reactions: Vec::new(),
             link: None,
             deleted: false,
@@ -1325,6 +1511,132 @@ mod tests {
         let rb = store.chat_revision(&b);
         assert!(store.edit_message(&b, &MessageId::new("2"), "z".into()));
         assert!(store.chat_revision(&b) > rb);
+    }
+
+    fn seed_group_member(store: &mut Store, group: &str, sender: &str, name: &str, ts: i64) {
+        store.ensure_chat(&jid(group));
+        store.set_names(NameKind::Saved, vec![(jid(sender), name.into())]);
+        let mut m = wa_msg(group, &format!("m{ts}"), "hi", ts, false);
+        m.sender_jid = Some(jid(sender));
+        store.add_live(m, true);
+    }
+
+    #[test]
+    fn encode_mentions_name_match_and_case() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        seed_group_member(&mut store, group, "15551110001@s.whatsapp.net", "Asha", 1);
+        let chat = store.get(&jid(group)).unwrap().clone();
+        let (text, mentions) = store.encode_mentions(&chat, "hey @asha!", &[]);
+        assert_eq!(text, "hey @15551110001!");
+        assert_eq!(mentions, vec![jid("15551110001@s.whatsapp.net")]);
+    }
+
+    #[test]
+    fn encode_mentions_longest_name_wins() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        seed_group_member(&mut store, group, "1@s.whatsapp.net", "Ann", 1);
+        seed_group_member(&mut store, group, "2@s.whatsapp.net", "Anna", 2);
+        let chat = store.get(&jid(group)).unwrap().clone();
+        let (text, mentions) = store.encode_mentions(&chat, "@Anna hi", &[]);
+        assert_eq!(text, "@2 hi");
+        assert_eq!(mentions, vec![jid("2@s.whatsapp.net")]);
+    }
+
+    #[test]
+    fn encode_mentions_digits_phone() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        seed_group_member(&mut store, group, "15551112222@s.whatsapp.net", "Bob", 1);
+        let chat = store.get(&jid(group)).unwrap().clone();
+        let (text, mentions) = store.encode_mentions(&chat, "ping @15551112222", &[]);
+        assert_eq!(text, "ping @15551112222");
+        assert_eq!(mentions, vec![jid("15551112222@s.whatsapp.net")]);
+    }
+
+    #[test]
+    fn encode_mentions_prefers_lid_in_groups() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        let pn = jid("15551113333@s.whatsapp.net");
+        let lid = jid("999888777@lid");
+        store.add_aliases(vec![(lid.clone(), pn.clone())]);
+        seed_group_member(&mut store, group, pn.as_str(), "Cara", 1);
+        let chat = store.get(&jid(group)).unwrap().clone();
+        let (text, mentions) = store.encode_mentions(&chat, "@Cara", &[]);
+        assert_eq!(text, "@999888777");
+        assert_eq!(mentions, vec![lid]);
+    }
+
+    #[test]
+    fn encode_mentions_one_to_one_untouched() {
+        let mut store = Store::default();
+        let chat_id = "15551110001@s.whatsapp.net";
+        store.set_names(NameKind::Saved, vec![(jid(chat_id), "Asha".into())]);
+        store.ensure_chat(&jid(chat_id));
+        let chat = store.get(&jid(chat_id)).unwrap().clone();
+        let (text, mentions) = store.encode_mentions(&chat, "hey @Asha", &[]);
+        assert_eq!(text, "hey @Asha");
+        assert!(mentions.is_empty());
+    }
+
+    #[test]
+    fn encode_mentions_excludes_self() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        let me = jid("15550001111@s.whatsapp.net");
+        store.set_me(vec![me.clone()]);
+        store.set_profile("Me".into(), None);
+        seed_group_member(&mut store, group, me.as_str(), "Me", 1);
+        seed_group_member(&mut store, group, "15551114444@s.whatsapp.net", "Dee", 2);
+        let chat = store.get(&jid(group)).unwrap().clone();
+        let (text, mentions) = store.encode_mentions(&chat, "@Me @Dee", &[]);
+        assert_eq!(text, "@Me @15551114444");
+        assert_eq!(mentions, vec![jid("15551114444@s.whatsapp.net")]);
+    }
+
+    #[test]
+    fn encode_mentions_explicit_skips_unknown_history() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        store.ensure_chat(&jid(group));
+        let friend = jid("15551115555@s.whatsapp.net");
+        store.set_names(NameKind::Saved, vec![(friend.clone(), "Eve".into())]);
+        let chat = store.get(&jid(group)).unwrap().clone();
+        // Not in chat history: name match alone finds nothing.
+        let (_, none) = store.encode_mentions(&chat, "@Eve", &[]);
+        assert!(none.is_empty());
+        // Explicit picker JID is enough.
+        let (text, mentions) = store.encode_mentions(&chat, "@Eve", std::slice::from_ref(&friend));
+        assert_eq!(text, "@15551115555");
+        assert_eq!(mentions, vec![friend]);
+    }
+
+    #[test]
+    fn has_unread_mention_last_unread_incoming() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        let me = jid("15550001111@s.whatsapp.net");
+        let other = jid("15551116666@s.whatsapp.net");
+        store.set_me(vec![me.clone()]);
+        store.ensure_chat(&jid(group));
+
+        let mut older = wa_msg(group, "1", "@15550001111 hi", 1, false);
+        older.sender_jid = Some(other.clone());
+        older.mentions = vec![me.clone()];
+        store.add_live(older, false);
+
+        let mut newer = wa_msg(group, "2", "no mention", 2, false);
+        newer.sender_jid = Some(other);
+        store.add_live(newer, false);
+
+        let chat = store.get_mut(&jid(group)).unwrap();
+        chat.unread = 1;
+        assert!(!store.has_unread_mention(store.get(&jid(group)).unwrap()));
+
+        store.get_mut(&jid(group)).unwrap().unread = 2;
+        assert!(store.has_unread_mention(store.get(&jid(group)).unwrap()));
     }
 
 }

@@ -28,6 +28,9 @@ pub struct WaMessage {
     pub sender_alias: Option<(Jid, Jid)>,
     pub media: Option<Media>,
     pub quote: Option<Quote>,
+    /// People the text mentions (`ContextInfo.mentioned_jid`). Each appears
+    /// in `text` as `@<user part of the JID>`.
+    pub mentions: Vec<Jid>,
     pub reactions: Vec<Reaction>,
     pub link: Option<LinkPreview>,
     /// Deleted for everyone before we saw it (history).
@@ -138,6 +141,9 @@ pub struct Message {
     /// The message this one replies to.
     #[serde(default)]
     pub quote: Option<Quote>,
+    /// People the text mentions; each appears in `text` as `@<user part of the JID>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Jid>,
     #[serde(default)]
     pub reactions: Vec<Reaction>,
     /// Preview the sender's app attached to a shared link.
@@ -187,6 +193,7 @@ impl From<WaMessage> for Message {
             sender_jid: m.sender_jid,
             media: m.media,
             quote: m.quote,
+            mentions: m.mentions,
             reactions: m.reactions,
             link: m.link,
             deleted: m.deleted,

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::domain::model::{
-    Delivery, Media, MediaKind, Message, Quote, Reactor, WaMessage,
+    Delivery, Media, MediaKind, Message, NameKind, Quote, Reactor, WaMessage,
 };
 use crate::domain::protocol::QuoteTarget;
 use crate::domain::emoji::{DEFAULT_QUICK, MAX_QUICK};
@@ -79,6 +79,7 @@ fn wa_msg(chat: &str, id: &str, text: &str, ts: i64, from_me: bool) -> WaMessage
         sender_alias: None,
         media: None,
         quote: None,
+        mentions: Vec::new(),
         reactions: Vec::new(),
         link: None,
         deleted: false,
@@ -96,6 +97,7 @@ fn local_msg(id: &str, text: &str, from_me: bool) -> Message {
         sender_jid: None,
         media: None,
         quote: None,
+        mentions: Vec::new(),
         reactions: Vec::new(),
         link: None,
         deleted: false,
@@ -378,7 +380,7 @@ fn send_text_whitespace_no_send() {
 
     for text in ["", "   ", "\n\t"] {
         let effects = s.act(
-            Intent::SendText { chat: jid(CHAT), text: text.into(), quote: None },
+            Intent::SendText { chat: jid(CHAT), text: text.into(), quote: None, mentions: Vec::new() },
             &ctx(Some(CHAT)),
         );
         assert!(
@@ -402,6 +404,7 @@ fn send_text_pending_local_wa_sent_save() {
             chat: jid(CHAT),
             text: "hello".into(),
             quote: None,
+            mentions: Vec::new(),
         },
         &ctx(Some(CHAT)),
     );
@@ -413,13 +416,15 @@ fn send_text_pending_local_wa_sent_save() {
     assert_eq!(m.timestamp, NOW);
     assert_eq!(m.delivery, Delivery::Pending);
     assert!(m.quote.is_none());
+    assert!(m.mentions.is_empty());
 
     match find_wa(&effects, |c| matches!(c, WaCommand::Send { .. })).expect("Send") {
-        WaCommand::Send { chat, local_id, text, quote } => {
+        WaCommand::Send { chat, local_id, text, quote, mentions } => {
             assert_eq!(chat, &jid(CHAT));
             assert_eq!(local_id, &local);
             assert_eq!(text, "hello");
             assert!(quote.is_none());
+            assert!(mentions.is_empty());
         }
         _ => unreachable!(),
     }
@@ -446,6 +451,7 @@ fn send_text_stores_quote_on_message() {
             chat: jid(CHAT),
             text: "reply".into(),
             quote: Some(quote.clone()),
+            mentions: Vec::new(),
         },
         &ctx(Some(CHAT)),
     );
@@ -462,6 +468,43 @@ fn send_text_stores_quote_on_message() {
     );
     match find_wa(&effects, |c| matches!(c, WaCommand::Send { .. })).expect("Send") {
         WaCommand::Send { quote: q, .. } => assert_eq!(q.as_ref(), Some(&quote)),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn send_text_group_encodes_mentions() {
+    let group = "120@g.us";
+    let member = "15551119999@s.whatsapp.net";
+    let mut store = Store::default();
+    store.ensure_chat(&jid(group));
+    store.set_names(NameKind::Saved, vec![(jid(member), "Fran".into())]);
+    let mut prior = wa_msg(group, "p1", "hi", NOW - 10, false);
+    prior.sender_jid = Some(jid(member));
+    store.add_live(prior, true);
+    let mut s = session(store);
+    let _ = s.badge();
+
+    let effects = s.act(
+        Intent::SendText {
+            chat: jid(group),
+            text: "hey @Fran".into(),
+            quote: None,
+            mentions: Vec::new(),
+        },
+        &ctx(Some(group)),
+    );
+
+    let local = mid(&format!("local-{NOW}-1"));
+    let m = s.store.message(&jid(group), &local).expect("local");
+    assert_eq!(m.text, "hey @15551119999");
+    assert_eq!(m.mentions, vec![jid(member)]);
+
+    match find_wa(&effects, |c| matches!(c, WaCommand::Send { .. })).expect("Send") {
+        WaCommand::Send { text, mentions, .. } => {
+            assert_eq!(text, "hey @15551119999");
+            assert_eq!(mentions, &vec![jid(member)]);
+        }
         _ => unreachable!(),
     }
 }
@@ -496,6 +539,7 @@ fn send_files_one_per_file_caption_quote_on_first() {
             ],
             caption: Some("caption".into()),
             quote: Some(quote.clone()),
+            mentions: Vec::new(),
         },
         &ctx(Some(CHAT)),
     );
@@ -543,6 +587,7 @@ fn send_files_one_per_file_caption_quote_on_first() {
             files: vec![outgoing("/tmp/e.jpg", MediaKind::Image, Some("e.jpg"))],
             caption: None,
             quote: None,
+            mentions: Vec::new(),
         },
         &ctx(Some(CHAT)),
     );
@@ -565,6 +610,7 @@ fn send_files_empty_no_sends() {
             files: vec![],
             caption: Some("x".into()),
             quote: None,
+            mentions: Vec::new(),
         },
         &ctx(Some(CHAT)),
     );

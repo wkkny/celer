@@ -141,19 +141,22 @@ fn link_preview(message: &wa::Message, chat: &AppJid, id: &MessageId) -> Option<
     Some(LinkPreview { url, title, description, thumbnail })
 }
 
-/// Reply metadata of a message: which message it quotes, by whom, and a
-/// one-line rendering of the quoted content.
-fn quote_of(message: &wa::Message) -> Option<Quote> {
+fn context_of(message: &wa::Message) -> Option<&wa::ContextInfo> {
     let m = message.get_base_message();
-    let context = m
-        .extended_text_message
+    m.extended_text_message
         .as_option()
         .and_then(|x| x.context_info.as_option())
         .or_else(|| m.image_message.as_option().and_then(|x| x.context_info.as_option()))
         .or_else(|| m.video_message.as_option().and_then(|x| x.context_info.as_option()))
         .or_else(|| m.audio_message.as_option().and_then(|x| x.context_info.as_option()))
         .or_else(|| m.document_message.as_option().and_then(|x| x.context_info.as_option()))
-        .or_else(|| m.sticker_message.as_option().and_then(|x| x.context_info.as_option()))?;
+        .or_else(|| m.sticker_message.as_option().and_then(|x| x.context_info.as_option()))
+}
+
+/// Reply metadata of a message: which message it quotes, by whom, and a
+/// one-line rendering of the quoted content.
+fn quote_of(message: &wa::Message) -> Option<Quote> {
+    let context = context_of(message)?;
     let id = MessageId::new(context.stanza_id.clone().filter(|id| !id.is_empty())?);
     let text = context
         .quoted_message
@@ -161,6 +164,22 @@ fn quote_of(message: &wa::Message) -> Option<Quote> {
         .map(quoted_label)
         .unwrap_or_else(|| "Message".into());
     Some(Quote { id, sender_jid: context.participant.clone().map(AppJid::new), text })
+}
+
+/// People `@mentioned` in a message (bare JIDs, deduplicated).
+fn mentions_of(message: &wa::Message) -> Vec<AppJid> {
+    let Some(context) = context_of(message) else { return Vec::new() };
+    let mut out = Vec::new();
+    for raw in &context.mentioned_jid {
+        if raw.is_empty() {
+            continue;
+        }
+        let jid = AppJid::new(raw.clone()).bare();
+        if !out.contains(&jid) {
+            out.push(jid);
+        }
+    }
+    out
 }
 
 pub(super) fn quoted_label(message: &wa::Message) -> String {
@@ -189,7 +208,7 @@ pub(super) fn quoted_label(message: &wa::Message) -> String {
 
 /// Our own JID as a group or chat knows us (private id in groups when we
 /// have one, phone number otherwise).
-fn own_jid(client: &Client, chat: &Jid) -> Option<String> {
+pub(super) fn own_jid(client: &Client, chat: &Jid) -> Option<String> {
     let own = if chat.is_group() { client.lid().or_else(|| client.pn()) } else { client.pn() };
     own.map(|j| j.to_non_ad_string())
 }
@@ -279,6 +298,7 @@ pub(super) async fn convert_live(client: &Client, info: &MessageInfo, message: &
         sender_alias,
         media,
         quote: quote_of(message),
+        mentions: mentions_of(message),
         reactions: Vec::new(),
         link,
         deleted: false,
@@ -327,6 +347,7 @@ pub(super) async fn convert_history(
                         sender_alias: None,
                         media: None,
                         quote: None,
+                        mentions: Vec::new(),
                         reactions: Vec::new(),
                         link: None,
                         deleted: true,
@@ -399,6 +420,7 @@ pub(super) async fn convert_history(
                 sender_alias: None,
                 media,
                 quote: quote_of(message),
+                mentions: mentions_of(message),
                 reactions,
                 link,
                 deleted: false,
@@ -682,5 +704,47 @@ mod tests {
         assert_eq!(q.id, MessageId::new("orig"));
         assert_eq!(q.sender_jid, Some(AppJid::new("1@s.whatsapp.net")));
         assert_eq!(q.text, "earlier");
+    }
+
+    #[test]
+    fn mentions_of_reads_and_dedups_context() {
+        let ext = wa::Message {
+            extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+                text: Some("hi @919876543210 and @123456789012345".into()),
+                context_info: MessageField::some(wa::ContextInfo {
+                    mentioned_jid: vec![
+                        "919876543210:4@s.whatsapp.net".into(),
+                        String::new(),
+                        "919876543210@s.whatsapp.net".into(),
+                        "123456789012345@lid".into(),
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            mentions_of(&ext),
+            vec![
+                AppJid::new("919876543210@s.whatsapp.net"),
+                AppJid::new("123456789012345@lid"),
+            ]
+        );
+
+        let img = wa::Message {
+            image_message: MessageField::some(wa::message::ImageMessage {
+                caption: Some("look @15551234567".into()),
+                context_info: MessageField::some(wa::ContextInfo {
+                    mentioned_jid: vec!["15551234567@s.whatsapp.net".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(mentions_of(&img), vec![AppJid::new("15551234567@s.whatsapp.net")]);
+
+        assert!(mentions_of(&wa::Message::text("no context")).is_empty());
     }
 }

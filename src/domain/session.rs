@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::domain::store::Store;
+use crate::domain::text::render_mentions;
 
 use super::ids::{Jid, MessageId, Reactor};
 use super::model::{Delivery, Media, MediaKind, Message, NameKind, Quote};
@@ -103,9 +104,22 @@ pub enum Intent {
     StartChat(Jid),
     /// The composer's text changed in `chat`; `empty` once it's blank again.
     ComposerChanged { chat: Jid, empty: bool },
-    SendText { chat: Jid, text: String, quote: Option<QuoteTarget> },
+    SendText {
+        chat: Jid,
+        text: String,
+        quote: Option<QuoteTarget>,
+        /// Explicit mention JIDs (composer picker); empty → resolve `@Name` from chat.
+        mentions: Vec<Jid>,
+    },
     /// Files picked or dropped; the caption goes on the first one, as does the quote.
-    SendFiles { chat: Jid, files: Vec<OutgoingFile>, caption: Option<String>, quote: Option<QuoteTarget> },
+    SendFiles {
+        chat: Jid,
+        files: Vec<OutgoingFile>,
+        caption: Option<String>,
+        quote: Option<QuoteTarget>,
+        /// Mentions for the caption on the first file (same rules as [`Intent::SendText`]).
+        mentions: Vec<Jid>,
+    },
     /// A GIF or sticker we already have, from the picker.
     SendSaved { chat: Jid, media: Media },
     /// Toggle our `emoji` reaction on a message (same emoji again removes it).
@@ -322,9 +336,10 @@ impl Session {
                     self.composing = Some((chat, ctx.at + COMPOSING_IDLE));
                 }
             }
-            Intent::SendText { chat, text, quote } => {
+            Intent::SendText { chat, text, quote, mentions: explicit } => {
                 let text = text.trim().to_string();
                 if !text.is_empty() {
+                    let (text, mentions) = self.encode_outgoing(&chat, &text, &explicit);
                     let local_id = self.next_local_id(ctx.now);
                     self.store.add_local(
                         &chat,
@@ -343,6 +358,7 @@ impl Session {
                                 sender_jid: q.sender_jid.clone(),
                                 text: q.text.clone(),
                             }),
+                            mentions: mentions.clone(),
                             reactions: Vec::new(),
                             deleted: false,
                             edited: false,
@@ -353,17 +369,19 @@ impl Session {
                         local_id,
                         text,
                         quote,
+                        mentions,
                     }));
                     self.stop_composing(&mut effects);
                     effects.push(Effect::Sent(chat));
                     effects.push(Effect::Save);
                 }
             }
-            Intent::SendFiles { chat, files, caption, quote } => {
+            Intent::SendFiles { chat, files, caption, quote, mentions: explicit } => {
                 if !files.is_empty() {
                     let mut caption =
                         caption.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
                     let mut quote = quote;
+                    let mut pending_mentions = Some(explicit);
                     for file in files {
                         let local_id = self.next_local_id(ctx.now);
                         let label = match file.kind {
@@ -371,8 +389,18 @@ impl Session {
                             MediaKind::Video => "Video".to_string(),
                             _ => file.file_name.clone().unwrap_or_else(|| "Document".into()),
                         };
-                        let this_caption = caption.take();
                         let this_quote = quote.take();
+                        let (this_caption, mentions) = match caption.take() {
+                            Some(c) => {
+                                let explicit = pending_mentions.take().unwrap_or_default();
+                                let (c, mentions) = self.encode_outgoing(&chat, &c, &explicit);
+                                (Some(c), mentions)
+                            }
+                            None => {
+                                pending_mentions = None;
+                                (None, Vec::new())
+                            }
+                        };
                         self.store.add_local(
                             &chat,
                             Message {
@@ -406,6 +434,7 @@ impl Session {
                                     sender_jid: q.sender_jid.clone(),
                                     text: q.text.clone(),
                                 }),
+                                mentions: mentions.clone(),
                                 reactions: Vec::new(),
                                 link: None,
                                 deleted: false,
@@ -418,6 +447,7 @@ impl Session {
                             path: file.path,
                             caption: this_caption,
                             quote: this_quote,
+                            mentions,
                         }));
                     }
                     self.stop_composing(&mut effects);
@@ -443,6 +473,7 @@ impl Session {
                         sender_jid: None,
                         media: Some(echo),
                         quote: None,
+                        mentions: Vec::new(),
                         reactions: Vec::new(),
                         link: None,
                         deleted: false,
@@ -650,8 +681,12 @@ impl Session {
                     // Old messages delivered in a batch on reconnect stay quiet.
                     let fresh = ctx.now.saturating_sub(m.timestamp) < NOTIFY_FRESH_SECS;
                     let receipt = (m.id.clone(), m.sender_jid.clone());
-                    let (sender_jid, sender_name, text) =
-                        (m.sender_jid.clone(), m.sender_name.clone(), m.text.clone());
+                    let (sender_jid, sender_name, text, mentions) = (
+                        m.sender_jid.clone(),
+                        m.sender_name.clone(),
+                        m.text.clone(),
+                        m.mentions.clone(),
+                    );
                     if self.store.add_live(m, open) && incoming {
                         if open {
                             opened_chat_receipts.push(receipt);
@@ -661,6 +696,7 @@ impl Session {
                                 sender_jid.as_ref(),
                                 sender_name.as_deref(),
                                 &text,
+                                &mentions,
                             )
                         {
                             effects.push(effect);
@@ -876,25 +912,46 @@ impl Session {
         }
     }
 
+    /// Resolve `@Name` tokens for an outgoing group message (or leave 1:1 alone).
+    fn encode_outgoing(&self, chat: &Jid, text: &str, explicit: &[Jid]) -> (String, Vec<Jid>) {
+        match self.store.get(chat) {
+            Some(c) => self.store.encode_mentions(c, text, explicit),
+            None => (text.to_string(), Vec::new()),
+        }
+    }
+
     fn notify_message(
         &self,
         chat: &Jid,
         sender_jid: Option<&Jid>,
         sender_name: Option<&str>,
         text: &str,
+        mentions: &[Jid],
     ) -> Option<Effect> {
         if !self.prefs.enabled {
             return None;
         }
         let c = self.store.get(chat)?;
-        let body =
-            if self.prefs.preview { first_line(text) } else { "New message".to_string() };
-        let (title, body) = match sender_jid.filter(|_| c.is_group()) {
+        let mentioned = mentions.iter().any(|j| self.store.is_me(j));
+        let body = if self.prefs.preview {
+            let (rendered, _) =
+                render_mentions(text, mentions, |j| self.store.mention_name(j));
+            first_line(&rendered)
+        } else {
+            "New message".to_string()
+        };
+        let chat_name = c.display_name();
+        let title = if mentioned {
+            format!("{chat_name} · mentioned you")
+        } else {
+            chat_name
+        };
+        let body = match sender_jid.filter(|_| c.is_group()) {
             Some(jid) => {
                 let who = self.store.sender_name(jid, sender_name).name;
-                (c.display_name(), format!("{who}: {body}"))
+                format!("{who}: {body}")
             }
-            None => (c.display_name(), body),
+            None => body,
         };
         Some(Effect::Notify {
             chat: chat.clone(),

@@ -537,6 +537,7 @@ mod tests {
             sender_jid: None,
             media: None,
             quote: None,
+            mentions: Vec::new(),
             reactions: Vec::new(),
             link: None,
             deleted: false,

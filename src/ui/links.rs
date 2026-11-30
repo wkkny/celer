@@ -35,26 +35,79 @@ fn link_color(on_accent: bool) -> Rgba {
     if on_accent { rgb(0xffffff) } else { theme::link() }
 }
 
-/// Message text with its links coloured, underlined and clickable.
-pub(super) fn rich_text(id: &MessageId, text: &SharedString, links: &[Range<usize>], on_accent: bool) -> AnyElement {
-    if links.is_empty() {
+#[derive(Debug, PartialEq)]
+enum SpanKind {
+    Link(String),
+    Mention(Jid),
+}
+
+/// Combines mention spans and link ranges into one sorted, non-overlapping list.
+/// Any link overlapping a mention is dropped so the mention wins.
+fn merge_spans(
+    text: &str,
+    links: &[Range<usize>],
+    mentions: &[text::MentionSpan],
+) -> Vec<(Range<usize>, SpanKind)> {
+    let mut out = Vec::with_capacity(links.len() + mentions.len());
+    for m in mentions {
+        if m.range.start < m.range.end && m.range.end <= text.len() {
+            out.push((m.range.clone(), SpanKind::Mention(m.jid.clone())));
+        }
+    }
+    for r in links {
+        if r.start < r.end
+            && r.end <= text.len()
+            && !mentions.iter().any(|m| r.start < m.range.end && m.range.start < r.end)
+        {
+            out.push((r.clone(), SpanKind::Link(text::link_target(&text[r.clone()]))));
+        }
+    }
+    out.sort_by_key(|(r, _)| (r.start, r.end));
+    out
+}
+
+/// Message text with its links (underlined) and `@mentions` (bold, no underline)
+/// coloured and clickable.
+pub(super) fn rich_text(
+    id: &MessageId,
+    text: &SharedString,
+    links: &[Range<usize>],
+    mentions: &[text::MentionSpan],
+    on_accent: bool,
+    view: WeakEntity<Celer>,
+) -> AnyElement {
+    let spans = merge_spans(text, links, mentions);
+    if spans.is_empty() {
         return text.clone().into_any_element();
     }
     let color: gpui::Hsla = link_color(on_accent).into();
-    let style = HighlightStyle {
+    let link_style = HighlightStyle {
         color: Some(color),
         underline: Some(UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
         ..Default::default()
     };
-    let targets: Vec<String> = links.iter().map(|r| text::link_target(&text[r.clone()])).collect();
-    InteractiveText::new(
-        SharedString::from(format!("text-{id}")),
-        StyledText::new(text.clone()).with_highlights(links.iter().map(|r| (r.clone(), style))),
-    )
-    .on_click(links.to_vec(), move |ix, _, _| {
-        if let Some(url) = targets.get(ix) {
-            open_path(url);
+    let mention_style = HighlightStyle {
+        color: Some(color),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    let styled = StyledText::new(text.clone()).with_highlights(spans.iter().map(|(r, kind)| {
+        let style = match kind {
+            SpanKind::Link(_) => link_style,
+            SpanKind::Mention(_) => mention_style,
+        };
+        (r.clone(), style)
+    }));
+    let ranges: Vec<Range<usize>> = spans.iter().map(|(r, _)| r.clone()).collect();
+    let targets: Vec<SpanKind> = spans.into_iter().map(|(_, kind)| kind).collect();
+    InteractiveText::new(SharedString::from(format!("text-{id}")), styled)
+    .on_click(ranges, move |ix, window, cx| match targets.get(ix) {
+        Some(SpanKind::Link(url)) => open_path(url),
+        Some(SpanKind::Mention(jid)) => {
+            let jid = jid.clone();
+            let _ = view.update(cx, |this, cx| this.open_mention(&jid, window, cx));
         }
+        None => {}
     })
     .into_any_element()
 }
@@ -278,5 +331,27 @@ impl Celer {
                 .child(list)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_spans_sorts_and_drops_overlapping_links() {
+        let text = "see https://a.co and @Alice.dev then www.b.org";
+        let links = text::find_links(text);
+        let jid = Jid::new("15551234567@s.whatsapp.net");
+        let mention_start = text.find("@Alice.dev").unwrap();
+        let mention_end = mention_start + "@Alice.dev".len();
+        let mentions = vec![text::MentionSpan { range: mention_start..mention_end, jid: jid.clone() }];
+
+        let spans = merge_spans(text, &links, &mentions);
+        assert_eq!(spans.len(), 3);
+        assert!(matches!(&spans[0].1, SpanKind::Link(u) if u == "https://a.co"));
+        assert_eq!(spans[1], (mention_start..mention_end, SpanKind::Mention(jid)));
+        assert!(matches!(&spans[2].1, SpanKind::Link(u) if u == "https://www.b.org"));
+        assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
     }
 }

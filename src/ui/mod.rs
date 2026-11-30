@@ -757,6 +757,14 @@ impl Celer {
         cx.notify();
     }
 
+    /// Opens a mentioned person's 1:1 chat when we know their phone-number JID.
+    pub(super) fn open_mention(&mut self, jid: &Jid, window: &mut Window, cx: &mut Context<Self>) {
+        let canon = self.session.store.canonical(jid);
+        if canon.is_phone() {
+            self.start_chat(canon, window, cx);
+        }
+    }
+
     fn on_composer_change(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.selected.clone() else { return };
         let empty = fields::area_value_trimmed(&self.composer, cx).is_empty();
@@ -779,7 +787,14 @@ impl Celer {
                 ),
             }
         };
-        self.composer_state.replying = Some(ReplyDraft { chat: chat.clone(), target, name: name.into(), color });
+        let preview = self
+            .session
+            .store
+            .message(chat, id)
+            .map(|m| plain_mentions(&target.text, &m.mentions, &self.session.store))
+            .unwrap_or_else(|| target.text.clone());
+        self.composer_state.replying =
+            Some(ReplyDraft { chat: chat.clone(), target, preview: preview.into(), name: name.into(), color });
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -878,7 +893,7 @@ impl Celer {
         let caption = Some(fields::area_value_trimmed(&self.composer, cx)).filter(|c| !c.is_empty());
         let quote = self.composer_state.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
         let files = paths.into_iter().filter(|p| p.is_file()).map(outgoing_file).collect();
-        self.act(Intent::SendFiles { chat: jid, files, caption, quote }, cx);
+        self.act(Intent::SendFiles { chat: jid, files, caption, quote, mentions: Vec::new() }, cx);
         fields::clear_area(&self.composer, window, cx);
     }
 
@@ -951,7 +966,7 @@ impl Celer {
             return;
         }
         let quote = self.composer_state.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
-        self.act(Intent::SendText { chat: jid, text, quote }, cx);
+        self.act(Intent::SendText { chat: jid, text, quote, mentions: Vec::new() }, cx);
         fields::clear_area(&self.composer, window, cx);
     }
 
@@ -1392,7 +1407,7 @@ impl Celer {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(quote_block(reply.name.clone(), reply.color, reply.target.text.clone().into(), false)),
+                                .child(quote_block(reply.name.clone(), reply.color, reply.preview.clone(), false)),
                         )
                         .child(
                             div()
@@ -1870,6 +1885,14 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_string()
 }
 
+fn plain_mentions(raw: &str, mentions: &[Jid], store: &Store) -> String {
+    if mentions.is_empty() {
+        raw.to_string()
+    } else {
+        text::render_mentions(raw, mentions, |j| store.mention_name(j)).0
+    }
+}
+
 /// A chat's placeholder-avatar colour, stable per chat id.
 fn chat_color(chat: &Chat) -> Rgba {
     const PALETTE: [u32; 10] = [
@@ -1983,6 +2006,7 @@ fn date_chip(label: &str) -> impl IntoElement {
 struct ReplyDraft {
     chat: Jid,
     target: QuoteTarget,
+    preview: SharedString,
     name: SharedString,
     color: Rgba,
 }
@@ -2085,6 +2109,8 @@ struct ChatRow {
     preview: SharedString,
     time: SharedString,
     unread: usize,
+    /// An unread message mentions us.
+    mentioned: bool,
     /// Live composing label, when someone is typing in this chat.
     typing: Option<SharedString>,
     last_delivery: Option<Delivery>,
@@ -2101,14 +2127,20 @@ impl ChatRow {
             Some(m) if m.deleted => {
                 if m.from_me { "You deleted this message".into() } else { "This message was deleted".into() }
             }
-            Some(m) if chat.is_group() && !m.from_me => match &m.sender_jid {
-                Some(jid) => {
-                    let sender = store.sender_name(jid, m.sender_name.as_deref());
-                    format!("{}: {}", sender.name, first_line(&m.text))
+            Some(m) => {
+                let line = first_line(&plain_mentions(&m.text, &m.mentions, store));
+                if chat.is_group() && !m.from_me {
+                    match &m.sender_jid {
+                        Some(jid) => {
+                            let sender = store.sender_name(jid, m.sender_name.as_deref());
+                            format!("{}: {}", sender.name, line)
+                        }
+                        None => line,
+                    }
+                } else {
+                    line
                 }
-                None => first_line(&m.text),
-            },
-            Some(m) => first_line(&m.text),
+            }
             None => String::new(),
         };
         Self {
@@ -2117,6 +2149,7 @@ impl ChatRow {
             preview: preview.into(),
             time: last.map(|m| format::list_time(m.timestamp)).unwrap_or_default().into(),
             unread: chat.unread,
+            mentioned: store.has_unread_mention(chat),
             typing: store.typing_label(chat).map(SharedString::from),
             last_delivery: last.filter(|m| m.from_me).map(|m| m.delivery),
             last_media: last.and_then(|m| m.media.as_ref()).map(|m| m.kind),
@@ -2145,6 +2178,8 @@ enum MessageRow {
         reactions: Vec<ReactionChip>,
         /// URL byte ranges in `text` (or the caption, for media).
         links: Vec<std::ops::Range<usize>>,
+        /// Mention spans in `text` (or the caption, for media).
+        mentions: Vec<text::MentionSpan>,
         preview: Option<PreviewRow>,
         deleted: bool,
         edited: bool,
@@ -2368,9 +2403,34 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
                     phone: phone.map(Into::into),
                 }
             });
-        let media = m.media.as_ref().map(|media| {
-            MediaRow::new(media, downloading.contains(&(chat.jid.clone(), m.id.clone())))
-        });
+        let (media, rendered_text, links, mentions) = match &m.media {
+            Some(media) => {
+                let mut row = MediaRow::new(media, downloading.contains(&(chat.jid.clone(), m.id.clone())));
+                let (links, mentions) = match row.caption.take() {
+                    Some(raw) => {
+                        let (rendered, spans) = if m.mentions.is_empty() {
+                            (raw.to_string(), Vec::new())
+                        } else {
+                            text::render_mentions(&raw, &m.mentions, |j| store.mention_name(j))
+                        };
+                        let links = text::find_links(&rendered);
+                        row.caption = Some(rendered.into());
+                        (links, spans)
+                    }
+                    None => (Vec::new(), Vec::new()),
+                };
+                (Some(row), m.text.clone(), links, mentions)
+            }
+            None => {
+                let (rendered, spans) = if m.mentions.is_empty() {
+                    (m.text.clone(), Vec::new())
+                } else {
+                    text::render_mentions(&m.text, &m.mentions, |j| store.mention_name(j))
+                };
+                let links = text::find_links(&rendered);
+                (None, rendered, links, spans)
+            }
+        };
         let quote = m.quote.as_ref().map(|q| {
             let (name, color) = match &q.sender_jid {
                 Some(jid) if !store.is_me(jid) => {
@@ -2380,7 +2440,14 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
                 }
                 _ => ("You".to_string(), theme::accent_dark()),
             };
-            QuoteRow { id: q.id.clone(), name: name.into(), color, text: q.text.clone().into() }
+            let quoted_text = chat
+                .messages
+                .iter()
+                .rev()
+                .find(|orig| orig.id == q.id)
+                .map(|orig| plain_mentions(&q.text, &orig.mentions, store))
+                .unwrap_or_else(|| q.text.clone());
+            QuoteRow { id: q.id.clone(), name: name.into(), color, text: quoted_text.into() }
         });
         let mut reactions: Vec<ReactionChip> = Vec::new();
         for r in &m.reactions {
@@ -2404,7 +2471,7 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
         }
         rows.push(MessageRow::Bubble {
             id: m.id.clone(),
-            text: m.text.clone().into(),
+            text: rendered_text.into(),
             time: format::bubble_time(m.timestamp).into(),
             from_me: m.from_me,
             delivery: m.delivery,
@@ -2414,7 +2481,8 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
             media,
             quote,
             reactions,
-            links: text::find_links(&m.text),
+            links,
+            mentions,
             deleted: m.deleted,
             edited: m.edited,
             can_revoke: m.from_me && storage::now() - m.timestamp < 60 * 60 * 60,
@@ -2503,6 +2571,7 @@ fn message_row_inner(
             quote,
             reactions,
             links,
+            mentions,
             preview,
             deleted,
             edited,
@@ -2591,6 +2660,7 @@ fn message_row_inner(
                     .child(div().absolute().bottom(px(4.)).right(px(4.)).child(bubble_meta(time, *edited, from_me, *delivery, true)))
                     .into_any_element(),
                 Some(m) if m.is_visual() || m.kind == MediaKind::Location => {
+                    let from_caption = m.caption.is_some();
                     let caption = m.caption.clone().or_else(|| {
                         (m.kind == MediaKind::Location).then(|| m.title.clone()).flatten()
                     });
@@ -2639,6 +2709,11 @@ fn message_row_inner(
                                 }),
                         )
                         .when_some(caption, |el, caption| {
+                            let body = if from_caption {
+                                rich_text(id, &caption, links, mentions, from_me, view.clone())
+                            } else {
+                                rich_text(id, &caption, &text::find_links(&caption), &[], from_me, view.clone())
+                            };
                             el.child(
                                 div()
                                     .w(px(m.width))
@@ -2649,13 +2724,7 @@ fn message_row_inner(
                                     .flex_wrap()
                                     .items_end()
                                     .gap_x(px(8.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .text_color(fg)
-                                            .child(rich_text(id, &caption, &text::find_links(&caption), from_me)),
-                                    )
+                                    .child(div().min_w_0().text_sm().text_color(fg).child(body))
                                     .child(bubble_meta(time, *edited, from_me, *delivery, false).ml_auto()),
                             )
                         })
@@ -2691,7 +2760,7 @@ fn message_row_inner(
                                 .pt_1()
                                 .text_sm()
                                 .text_color(fg)
-                                .child(rich_text(id, &caption, &text::find_links(&caption), from_me)),
+                                .child(rich_text(id, &caption, links, mentions, from_me, view.clone())),
                         )
                     })
                     .when(!voice_inline_meta, |el| {
@@ -2721,7 +2790,13 @@ fn message_row_inner(
                             .flex_wrap()
                             .items_end()
                             .gap_x(px(8.))
-                            .child(div().min_w_0().text_sm().text_color(fg).child(rich_text(id, text, links, from_me)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(fg)
+                                    .child(rich_text(id, text, links, mentions, from_me, view.clone())),
+                            )
                             .child(bubble_meta(time, *edited, from_me, *delivery, false).ml_auto().mb(px(-3.))),
                     )
                     .into_any_element(),
@@ -3439,6 +3514,22 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Celer>) -> AnyElemen
                         .gap_2()
                         .text_sm()
                         .child(preview)
+                        .when(row.mentioned, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(20.))
+                                    .rounded_full()
+                                    .bg(theme::accent())
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child("@"),
+                            )
+                        })
                         .when(row.unread > 0, |el| {
                             el.child(
                                 div()

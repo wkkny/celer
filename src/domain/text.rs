@@ -1,5 +1,49 @@
 //! Pure text and link helpers.
 
+use std::ops::Range;
+
+use super::ids::Jid;
+
+/// A mention in display text: `range` covers `@Name`, `jid` is who it names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MentionSpan {
+    pub range: Range<usize>,
+    pub jid: Jid,
+}
+
+/// Rewrites each `@<user part>` of a JID in `mentions` as `@<name(jid)>` and
+/// returns the new text with where each mention landed in it. Only exact
+/// tokens count: `@123` doesn't match inside `@1234`. Unlisted `@…` stays as is.
+pub fn render_mentions(text: &str, mentions: &[Jid], name: impl Fn(&Jid) -> String) -> (String, Vec<MentionSpan>) {
+    let mut out = String::with_capacity(text.len());
+    let mut spans = Vec::new();
+    if mentions.is_empty() {
+        return (text.to_string(), spans);
+    }
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let token_len = after.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(after.len());
+        let token = &after[..token_len];
+        match mentions.iter().find(|j| !token.is_empty() && j.user() == token) {
+            Some(jid) => {
+                let start = out.len();
+                out.push('@');
+                out.push_str(&name(jid));
+                spans.push(MentionSpan { range: start..out.len(), jid: jid.clone() });
+                rest = &after[token_len..];
+            }
+            None => {
+                out.push('@');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    (out, spans)
+}
+
 pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut finder = linkify::LinkFinder::new();
     finder.kinds(&[linkify::LinkKind::Url, linkify::LinkKind::Email]);
@@ -36,6 +80,23 @@ pub fn link_domain(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_mentions_swaps_ids_for_names() {
+        let a = Jid::new("919876543210@s.whatsapp.net");
+        let b = Jid::new("123456789012345@lid");
+        let name = |j: &Jid| if j == &a { "Asha".to_string() } else { "Ben".to_string() };
+        let (text, spans) = render_mentions("hi @919876543210 and @123456789012345!", &[a.clone(), b.clone()], name);
+        assert_eq!(text, "hi @Asha and @Ben!");
+        assert_eq!(&text[spans[0].range.clone()], "@Asha");
+        assert_eq!(spans[0].jid, a);
+        assert_eq!(&text[spans[1].range.clone()], "@Ben");
+
+        // Not listed, or only a prefix of the token: left alone.
+        let (text, spans) = render_mentions("@9198765432100 mail a@b.co @555", &[a], |_| "X".into());
+        assert_eq!(text, "@9198765432100 mail a@b.co @555");
+        assert!(spans.is_empty());
+    }
 
     #[test]
     fn find_links_and_targets() {

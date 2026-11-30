@@ -59,6 +59,7 @@ fn wa_msg(chat: &str, id: &str, text: &str, ts: i64, from_me: bool) -> WaMessage
         sender_alias: None,
         media: None,
         quote: None,
+        mentions: Vec::new(),
         reactions: Vec::new(),
         link: None,
         deleted: false,
@@ -478,6 +479,34 @@ fn group_notify_prefixes_sender() {
         Effect::Notify { title, body, .. } => {
             assert_eq!(title, "Family");
             assert_eq!(body, "Bob: hey");
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn notify_renders_mention_names_and_title_when_us() {
+    let group = "g@g.us";
+    let sender = "2@s.whatsapp.net";
+    let me = jid("15550001111@s.whatsapp.net");
+    let mut store = Store::default();
+    ensure_named(&mut store, group, "Family");
+    store.set_me(vec![me.clone()]);
+    store.set_profile("Kenny".into(), None);
+    store.set_names(NameKind::Saved, vec![(jid(sender), "Bob".into())]);
+    let mut s = session(store, Link::Linked);
+
+    let mut msg = wa_msg(group, "m1", "hi @15550001111", NOW - 5, false);
+    msg.sender_jid = Some(jid(sender));
+    msg.sender_name = Some("Bob".into());
+    msg.mentions = vec![me];
+
+    let effects = s.apply(WaEvent::Messages(vec![msg]), &ctx(None, false, NOW));
+
+    match find_notify(&effects).expect("Notify") {
+        Effect::Notify { title, body, .. } => {
+            assert_eq!(title, "Family · mentioned you");
+            assert_eq!(body, "Bob: hi @Kenny");
         }
         _ => unreachable!(),
     }

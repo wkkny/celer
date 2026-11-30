@@ -8,7 +8,7 @@ use crate::storage::paths;
 use crate::domain::ids::{Jid as AppJid, MessageId};
 use crate::domain::model::{Media, MediaKind, MediaSource};
 
-use super::{QuoteTarget, parse};
+use super::QuoteTarget;
 
 fn avatar_dir() -> PathBuf {
     let dir = paths::data_dir().join("avatars");
@@ -128,6 +128,7 @@ pub(super) async fn send_media(
     path: &std::path::Path,
     caption: Option<String>,
     quote: Option<&QuoteTarget>,
+    mentions: &[AppJid],
 ) -> Result<MessageId, String> {
     use whatsapp_rust::upload::UploadOptions;
     use whatsapp_rust::wacore::download::MediaType;
@@ -146,9 +147,10 @@ pub(super) async fn send_media(
         .upload(p.bytes, media_type, UploadOptions::default())
         .await
         .map_err(|e| format!("upload failed: {e}"))?;
-    let context = quote
-        .map(|q| MessageField::some(parse::quote_context(client, &jid, q)))
-        .unwrap_or_default();
+    let context = match super::mention::send_context(client, &jid, quote, mentions) {
+        Some(ctx) => MessageField::some(ctx),
+        None => Default::default(),
+    };
     let caption = caption.filter(|c| !c.trim().is_empty());
 
     let message = match p.kind {
