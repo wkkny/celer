@@ -24,6 +24,10 @@ impl TextSize {
     }
 }
 
+fn own_channel() -> crate::domain::update::Channel {
+    crate::domain::update::BuildInfo::current().channel
+}
+
 fn yes() -> bool {
     true
 }
@@ -62,8 +66,8 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub notification_preview: bool,
 
-    /// Which builds to update to.
-    #[serde(default)]
+    /// Which builds to update to. Until chosen, the channel this build came from.
+    #[serde(default = "own_channel")]
     pub update_channel: crate::domain::update::Channel,
     /// Check for and download updates automatically.
     #[serde(default = "yes")]
