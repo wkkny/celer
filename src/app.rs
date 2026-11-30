@@ -374,11 +374,14 @@ impl Wpui {
             }
             WaEvent::Receipt { chat, .. }
             | WaEvent::ReadElsewhere { chat }
-            | WaEvent::Avatar { chat, .. }
             | WaEvent::Sent { chat, .. }
             | WaEvent::SendFailed { chat, .. }
             | WaEvent::MediaDownloaded { chat, .. } => (true, Some(chat.as_str()) == selected),
             WaEvent::Typing { chat, .. } => (true, Some(chat.as_str()) == selected),
+            // A member's picture also shows beside their bubbles in an open group.
+            WaEvent::Avatar { chat, .. } => {
+                (true, selected.is_some_and(|s| s == chat.as_str() || s.ends_with("@g.us")))
+            }
         };
         // Avatar replies arrive by the hundred; only look for more work on
         // events that can introduce new chats.
@@ -2465,7 +2468,8 @@ fn ticks(delivery: Delivery, on_image: bool, size: f32) -> impl IntoElement {
 }
 
 /// Time, "edited" and our ticks, small, in a bubble's bottom-right corner.
-/// Over a photo or sticker it sits on a dark pill so it stays readable.
+/// Over a photo or sticker, and on our accent-coloured bubbles, it sits on a
+/// dark pill so the time and the read ticks stay readable in every theme.
 fn bubble_meta(time: &SharedString, edited: bool, from_me: bool, delivery: Delivery, over_image: bool) -> gpui::Div {
     let color = if from_me || over_image { rgba(0xffffff_cc) } else { theme::text_secondary() };
     div()
@@ -2479,7 +2483,9 @@ fn bubble_meta(time: &SharedString, edited: bool, from_me: bool, delivery: Deliv
         .when(edited, |el| el.child(div().italic().child("edited")))
         .child(time.clone())
         .when(from_me, |el| el.child(ticks(delivery, true, 14.)))
-        .when(over_image, |el| el.px(px(6.)).py(px(2.)).rounded_full().bg(rgba(0x0000_0073)))
+        .when(over_image || from_me, |el| {
+            el.px(px(6.)).py(px(2.)).rounded_full().bg(rgba(if over_image { 0x0000_0073 } else { 0x0000_0040 }))
+        })
 }
 
 fn open_path(path: impl AsRef<std::ffi::OsStr>) {
@@ -2652,7 +2658,7 @@ enum MessageRow {
         /// Ours and recent enough (WhatsApp allows ~2.5 days) to delete for everyone.
         can_revoke: bool,
         first_in_group: bool,
-        /// Last of a run from the same sender: shows the time under it.
+        /// Last of a run from the same sender: rounds the bubble's bottom corner.
         last_in_group: bool,
         media: Option<MediaRow>,
     },
@@ -2957,11 +2963,17 @@ fn name_initials(name: &str) -> String {
     if name.starts_with('+') {
         return "#".into();
     }
-    name.split_whitespace()
+    let initials: String = name
+        .split_whitespace()
         .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
         .take(2)
         .collect::<String>()
-        .to_uppercase()
+        .to_uppercase();
+    if !initials.is_empty() {
+        return initials;
+    }
+    // Emoji-only (or empty) names: show the first symbol rather than a blank circle.
+    name.chars().next().map(String::from).unwrap_or_else(|| "#".into())
 }
 
 fn message_row_inner(
