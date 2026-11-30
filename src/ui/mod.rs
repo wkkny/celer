@@ -24,6 +24,7 @@ pub(crate) mod video;
 
 mod format;
 mod layers;
+mod seek;
 mod link;
 mod updates;
 mod links;
