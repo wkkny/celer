@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+jobs:
+  release:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          BUILD="${GITHUB_RUN_NUMBER}"
+          COMMIT="${GITHUB_SHA:0:7}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            CHANNEL="stable"
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" != "v${CARGO_VERSION}" ]]; then
+              echo "::error::Tag '${TAG}' does not match Cargo.toml version 'v${CARGO_VERSION}'"
+              exit 1
+            fi
+            VERSION="${CARGO_VERSION}"
+          else
+            CHANNEL="dev"
+            TAG="dev"
+            VERSION="${CARGO_VERSION}-dev.${BUILD}"
+          fi
+
+          {
+            echo "channel=${CHANNEL}"
+            echo "build=${BUILD}"
+            echo "commit=${COMMIT}"
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build app bundle
+        env:
+          WPUI_CHANNEL: ${{ steps.meta.outputs.channel }}
+          WPUI_BUILD: ${{ steps.meta.outputs.build }}
+          WPUI_COMMIT: ${{ steps.meta.outputs.commit }}
+          WPUI_VERSION: ${{ steps.meta.outputs.version }}
+        run: scripts/bundle.sh
+
+      - name: Package release assets
+        env:
+          WPUI_CHANNEL: ${{ steps.meta.outputs.channel }}
+          WPUI_BUILD: ${{ steps.meta.outputs.build }}
+          WPUI_COMMIT: ${{ steps.meta.outputs.commit }}
+          WPUI_VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: scripts/package.sh
+
+      - name: Publish dev release
+        if: steps.meta.outputs.channel == 'dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WPUI_BUILD: ${{ steps.meta.outputs.build }}
+          WPUI_COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          NOTES=$(git log -1 --pretty=%s "$GITHUB_SHA")
+          gh release delete dev --yes --cleanup-tag || true
+          gh release create dev \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Dev build ${WPUI_BUILD} (${WPUI_COMMIT})" \
+            --notes "$NOTES" \
+            dist/WPUI.zip dist/latest.json
+
+      - name: Publish stable release
+        if: steps.meta.outputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          WPUI_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --title "WPUI ${WPUI_VERSION}" \
+            --generate-notes \
+            dist/WPUI.zip dist/latest.json

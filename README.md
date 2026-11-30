@@ -92,6 +92,28 @@ To unlink this Mac, click **Log out** in the sidebar footer or in **Settings > A
 | `src/bin/wa_link.rs` | Terminal-only linked-device test binary |
 | `scripts/bundle.sh` | Builds and ad-hoc signs `WPUI.app` |
 
+## Releases and updates
+
+Prebuilt Apple Silicon macOS bundles are published on GitHub Releases across two channels that share a single increasing CI build number:
+
+- **dev:** Every push to `main` replaces a single rolling prerelease tagged `dev`.
+- **stable:** Pushing a `v*` tag (for example `v0.2.0`) publishes a regular release for that version.
+
+Each release contains `WPUI.zip` (`WPUI.app`) and a `latest.json` manifest used by the in-app updater (`releases/latest/download/latest.json` for `stable`, `releases/download/dev/latest.json` for `dev`).
+
+Builds are ad-hoc signed (not Apple notarized), so after downloading and extracting a release manually for the first time, right-click `WPUI.app` and choose **Open** to allow macOS Gatekeeper to run it.
+
+To cut a stable release:
+
+1. Bump `version` in `Cargo.toml` and commit the change to `main`.
+2. Tag and push the matching `vX.Y.Z` tag:
+
+   ```sh
+   git tag vX.Y.Z && git push origin vX.Y.Z
+   ```
+
+   The release workflow verifies that the tag matches `v<version>` in `Cargo.toml` before publishing.
+
 ## Disclaimer
 
 WPUI is an unofficial, independent project and is not affiliated with, endorsed by, or sponsored by WhatsApp LLC or Meta Platforms, Inc. "WhatsApp" is a trademark of its respective owner. Using unofficial clients may violate WhatsApp's Terms of Service and can result in the linked phone number being banned. Use at your own risk.

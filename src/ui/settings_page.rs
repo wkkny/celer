@@ -517,12 +517,70 @@ impl Wpui {
                     })
             });
 
+        let build = crate::domain::update::BuildInfo::current();
+        let channel = s.update_channel;
+        let about = if build.is_local() {
+            format!("{} (local build)", build.version)
+        } else {
+            format!("{} · build {} · {}", build.version, build.build, build.commit)
+        };
+        let ready = matches!(self.update, super::updates::UpdateState::Ready { .. });
+        let updates = section("Updates")
+            .child(row(
+                "Version",
+                None,
+                div().text_sm().text_color(theme::text_secondary()).child(about),
+            ))
+            .child(row(
+                "Channel",
+                Some("Stable gets tagged releases. Dev gets every change as soon as it's pushed."),
+                segmented()
+                    .child(
+                        segment("channel-stable", "Stable", channel == crate::domain::update::Channel::Stable)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_update_channel(crate::domain::update::Channel::Stable, cx)
+                            })),
+                    )
+                    .child(
+                        segment("channel-dev", "Dev", channel == crate::domain::update::Channel::Dev)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_update_channel(crate::domain::update::Channel::Dev, cx)
+                            })),
+                    ),
+            ))
+            .child(row(
+                "Update automatically",
+                Some("Checks when WPUI starts and every few hours, and downloads in the background."),
+                Switch::new("set-auto-update")
+                    .checked(s.auto_update)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.change_settings(cx, |s| s.auto_update = *checked)
+                    })),
+            ))
+            .child(row(
+                "Status",
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_sm().text_color(theme::text_secondary()).child(self.update_status()))
+                    .child(if ready {
+                        button("restart-update", "Restart", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx)))
+                    } else {
+                        button("check-updates", "Check now", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx)))
+                    }),
+            ));
+
         let tab = self.settings_tab;
         let (title, content) = match tab {
             SettingsTab::Account => ("Account", account),
             SettingsTab::Notifications => ("Notifications", notifications),
             SettingsTab::Storage => ("Storage", storage),
             SettingsTab::Appearance => ("Appearance", appearance),
+            SettingsTab::Updates => ("Updates", updates),
         };
         let nav_item = |t: SettingsTab, glyph: Icon, label: &'static str| {
             let selected = tab == t;
@@ -600,7 +658,8 @@ impl Wpui {
                             .child(nav_item(SettingsTab::Account, Icon::User, "Account"))
                             .child(nav_item(SettingsTab::Notifications, Icon::Bell, "Notifications"))
                             .child(nav_item(SettingsTab::Storage, Icon::HardDrive, "Storage"))
-                            .child(nav_item(SettingsTab::Appearance, Icon::Palette, "Appearance")),
+                            .child(nav_item(SettingsTab::Appearance, Icon::Palette, "Appearance"))
+                            .child(nav_item(SettingsTab::Updates, Icon::Download, "Updates")),
                     )
                     .child(
                         div()
@@ -644,6 +703,7 @@ pub(super) enum SettingsTab {
     Notifications,
     Storage,
     Appearance,
+    Updates,
 }
 
 // ---------------------------------------------------------------- controls

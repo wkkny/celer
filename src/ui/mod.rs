@@ -23,6 +23,7 @@ pub(crate) mod video;
 
 mod format;
 mod layers;
+mod updates;
 mod links;
 mod palette;
 mod panels;
@@ -125,6 +126,8 @@ pub struct Wpui {
     save_pending: bool,
     /// What's already on disk, so saves write only the chats that changed.
     saver: Saver,
+    /// Where app updates stand (see `updates`).
+    update: updates::UpdateState,
     /// "Log out" was clicked once and is waiting for a confirming click.
     confirm_logout: bool,
     /// Sleeps until the session's next deadline, then ticks it.
@@ -249,7 +252,7 @@ impl Wpui {
 
         let settings = crate::ui::settings::Settings::load();
 
-        Self {
+        let mut this = Self {
             session: Session::new(store, link, notify_prefs(&settings)),
             wa,
             selected: None,
@@ -291,11 +294,14 @@ impl Wpui {
             focus_handle: cx.focus_handle(),
             save_pending: false,
             saver,
+            update: updates::UpdateState::default(),
             confirm_logout: false,
             wake: None,
             _events: events_task,
             _subscriptions: subscriptions,
-        }
+        };
+        this.start_update_checks(cx);
+        this
     }
 
     // ------------------------------------------------------------ whatsapp
@@ -1944,6 +1950,7 @@ impl Render for Wpui {
             .children(panel)
             .children(overlay)
             .children(self.render_notice())
+            .children(self.render_update_banner(cx))
     }
 }
 

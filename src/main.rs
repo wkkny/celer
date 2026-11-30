@@ -8,6 +8,7 @@ extern crate gpui_kit as gpui;
 mod domain;
 mod storage;
 mod ui;
+mod update;
 mod wa;
 
 use gpui::{App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};

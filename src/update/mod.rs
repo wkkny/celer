@@ -1,0 +1,267 @@
+//! Self-update: fetch the channel's `latest.json` from GitHub Releases,
+//! download and verify the zipped app, and swap it in for the running bundle.
+//! Blocking I/O; the UI runs these on a background thread. Whether to update
+//! is decided by `domain::update`.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use sha2::{Digest, Sha256};
+
+use crate::domain::update::{Channel, Manifest};
+
+/// Where releases are published.
+pub const REPO: &str = "wkkny/wpui";
+
+/// The fixed URL of a channel's manifest: stable is GitHub's "latest release"
+/// (which skips prereleases), dev is the rolling `dev` prerelease.
+pub fn manifest_url(channel: Channel) -> String {
+    match channel {
+        Channel::Stable => {
+            format!("https://github.com/{REPO}/releases/latest/download/latest.json")
+        }
+        Channel::Dev => format!("https://github.com/{REPO}/releases/download/dev/latest.json"),
+    }
+}
+
+/// Downloads and parses the channel's manifest.
+pub fn fetch_manifest(channel: Channel) -> Result<Manifest, String> {
+    let url = manifest_url(channel);
+    let mut response = ureq::get(&url)
+        .header("User-Agent", "WPUI-updater")
+        .call()
+        .map_err(|e| format!("fetching manifest: {e}"))?;
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("reading manifest body: {e}"))?;
+    serde_json::from_str(&body).map_err(|e| format!("parsing manifest: {e}"))
+}
+
+/// Downloads the zip into the data folder's `updates/`, checks its SHA-256
+/// against the manifest, unpacks it, and returns the path of the unpacked
+/// `WPUI.app`, ready for `install`.
+pub fn download(manifest: &Manifest) -> Result<PathBuf, String> {
+    let updates = crate::storage::paths::data_dir().join("updates");
+    if updates.exists() {
+        fs::remove_dir_all(&updates).map_err(|e| format!("clearing updates dir: {e}"))?;
+    }
+    fs::create_dir_all(&updates).map_err(|e| format!("creating updates dir: {e}"))?;
+
+    let zip_path = updates.join("WPUI.zip");
+    {
+        let mut response = ureq::get(&manifest.url)
+            .header("User-Agent", "WPUI-updater")
+            .call()
+            .map_err(|e| format!("downloading update: {e}"))?;
+        let mut reader = response.body_mut().as_reader();
+        let mut file =
+            File::create(&zip_path).map_err(|e| format!("creating zip file: {e}"))?;
+        io::copy(&mut reader, &mut file).map_err(|e| format!("writing zip: {e}"))?;
+        file.flush().map_err(|e| format!("flushing zip: {e}"))?;
+    }
+
+    if let Err(e) = verify_sha256(&zip_path, &manifest.sha256) {
+        let _ = fs::remove_file(&zip_path);
+        return Err(e);
+    }
+
+    let status = Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(&zip_path)
+        .arg(&updates)
+        .status()
+        .map_err(|e| format!("running ditto: {e}"))?;
+    if !status.success() {
+        return Err(format!("ditto unzip failed with {status}"));
+    }
+
+    let app = updates.join("WPUI.app");
+    if !app.is_dir() {
+        return Err("unpacked update is missing WPUI.app".into());
+    }
+    Ok(app)
+}
+
+/// Verify `path`'s contents against a hex SHA-256 (case-insensitive).
+fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|e| format!("opening file for hash: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("reading file for hash: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual.eq_ignore_ascii_case(expected_hex) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-256 mismatch: expected {expected_hex}, got {actual}"
+        ))
+    }
+}
+
+/// The `.app` bundle the running binary lives in, or `None` when running
+/// outside one (e.g. `cargo run`), in which case updates can't be installed.
+pub fn current_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    find_app_bundle(&exe)
+}
+
+/// Walk up from `exe` to an ancestor whose name ends in `.app` and that has
+/// `Contents/MacOS`. Pure path walk aside from the directory check.
+fn find_app_bundle(exe: &Path) -> Option<PathBuf> {
+    for ancestor in exe.ancestors() {
+        let name = ancestor.file_name()?.to_str()?;
+        if !name.ends_with(".app") {
+            continue;
+        }
+        if ancestor.join("Contents").join("MacOS").is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Replaces the running bundle with `staged` and relaunches it once this
+/// process has quit. The caller quits the app right after this returns Ok.
+pub fn install_and_relaunch(staged: &Path) -> Result<(), String> {
+    let bundle = current_bundle().ok_or_else(|| {
+        "not running from a .app bundle; can't install an update".to_string()
+    })?;
+    let old = bundle
+        .parent()
+        .ok_or_else(|| "bundle has no parent directory".to_string())?
+        .join("WPUI.app.old");
+
+    if old.exists() {
+        fs::remove_dir_all(&old).map_err(|e| format!("removing stale WPUI.app.old: {e}"))?;
+    }
+
+    fs::rename(&bundle, &old).map_err(|e| format!("moving current bundle aside: {e}"))?;
+
+    let placed = match fs::rename(staged, &bundle) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc_exdev()) || is_cross_device(&e) => {
+            let status = Command::new("/usr/bin/ditto")
+                .arg(staged)
+                .arg(&bundle)
+                .status()
+                .map_err(|e| format!("ditto install: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("ditto install failed with {status}"))
+            }
+        }
+        Err(e) => Err(format!("moving staged bundle into place: {e}")),
+    };
+
+    if let Err(err) = placed {
+        let _ = fs::rename(&old, &bundle);
+        return Err(err);
+    }
+
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&bundle)
+        .status();
+
+    Command::new("/bin/sh")
+        .arg("-c")
+        // Wait for this process to exit first: while it runs, `open` would
+        // just bring the old copy to the front instead of launching the new one.
+        .arg("while /bin/kill -0 \"$2\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$0\"; rm -rf \"$1\"")
+        .arg(&bundle)
+        .arg(&old)
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("scheduling relaunch: {e}"))?;
+
+    Ok(())
+}
+
+fn is_cross_device(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::CrossesDevices
+}
+
+/// `EXDEV` — rename across volumes. Hard-coded so we don't pull in `libc`.
+fn libc_exdev() -> i32 {
+    18
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn manifest_url_stable_and_dev() {
+        assert_eq!(
+            manifest_url(Channel::Stable),
+            "https://github.com/wkkny/wpui/releases/latest/download/latest.json"
+        );
+        assert_eq!(
+            manifest_url(Channel::Dev),
+            "https://github.com/wkkny/wpui/releases/download/dev/latest.json"
+        );
+    }
+
+    #[test]
+    fn verify_sha256_match_mismatch_and_uppercase() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(b"hello").unwrap();
+        }
+        // echo -n hello | shasum -a 256
+        let expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_sha256(&path, expected).is_ok());
+        assert!(verify_sha256(&path, &expected.to_uppercase()).is_ok());
+        let err = verify_sha256(&path, "0000000000000000000000000000000000000000000000000000000000000000")
+            .unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn find_app_bundle_walks_to_dot_app() {
+        let root = tempfile::tempdir().unwrap();
+        let macos = root
+            .path()
+            .join("WPUI.app")
+            .join("Contents")
+            .join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("WPUI");
+        File::create(&exe).unwrap();
+
+        assert_eq!(
+            find_app_bundle(&exe),
+            Some(root.path().join("WPUI.app"))
+        );
+
+        // No Contents/MacOS → None.
+        let bare = root.path().join("Other.app").join("MacOS").join("bin");
+        fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        File::create(&bare).unwrap();
+        assert_eq!(find_app_bundle(&bare), None);
+
+        // cargo-style path with no .app ancestor.
+        let cargo_exe = root.path().join("target").join("debug").join("wpui");
+        fs::create_dir_all(cargo_exe.parent().unwrap()).unwrap();
+        File::create(&cargo_exe).unwrap();
+        assert_eq!(find_app_bundle(&cargo_exe), None);
+    }
+}

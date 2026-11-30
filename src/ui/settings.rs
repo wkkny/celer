@@ -62,6 +62,13 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub notification_preview: bool,
 
+    /// Which builds to update to.
+    #[serde(default)]
+    pub update_channel: crate::domain::update::Channel,
+    /// Check for and download updates automatically.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
+
     /// Legacy light/dark/system enum — migrated once into `theme_id` / `follow_system`.
     #[serde(default, rename = "theme")]
     legacy_theme: Option<LegacyThemeMode>,
