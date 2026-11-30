@@ -2910,6 +2910,7 @@ fn message_row_inner(
                                     .gap_x(px(8.))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_sm()
                                             .text_color(fg)
                                             .child(rich_text(id, &caption, &data::find_links(&caption), from_me)),
@@ -2967,7 +2968,7 @@ fn message_row_inner(
                             .flex_wrap()
                             .items_end()
                             .gap_x(px(8.))
-                            .child(div().text_sm().text_color(fg).child(rich_text(id, text, links, from_me)))
+                            .child(div().min_w_0().text_sm().text_color(fg).child(rich_text(id, text, links, from_me)))
                             .child(bubble_meta(time, *edited, from_me, *delivery, false).ml_auto().mb(px(-3.))),
                     )
                     .into_any_element(),
@@ -3145,7 +3146,7 @@ fn message_row_inner(
             });
 
             let line = {
-                let bubble = div().max_w(relative(0.65)).child(bubble);
+                let bubble = div().min_w_0().max_w(relative(0.65)).child(bubble);
                 let row = div()
                     .group(group.clone())
                     .flex()
@@ -3184,6 +3185,7 @@ fn typing_bubble(label: String) -> AnyElement {
         .pb(px(6.))
         .child(
             div()
+                .min_w_0()
                 .max_w(relative(0.65))
                 .px(px(13.))
                 .py(px(8.))
@@ -3205,11 +3207,11 @@ fn sender_label(sender: SenderLabel) -> gpui::Div {
     div()
         .flex()
         .items_baseline()
-        .justify_between()
         .gap_3()
         .text_xs()
         .child(
             div()
+                .min_w_0()
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(sender.color)
