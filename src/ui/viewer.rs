@@ -1,6 +1,8 @@
 //! Full-window media viewer: photos, stickers, GIFs and videos open here
 //! instead of in another app. ←/→ browse the chat's media, Space plays or
-//! pauses, Esc closes.
+//! pauses, J/L seek backward or forward 5 s, Esc closes.
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use chrono::TimeZone;
 use gpui::KeyDownEvent;
@@ -8,11 +10,23 @@ use gpui::KeyDownEvent;
 use super::*;
 use crate::domain::model::{Jid, MessageId};
 
+/// Remembers the chosen video playback speed across viewer opens in this session.
+static VIDEO_SPEED: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+fn saved_video_speed() -> f32 {
+    f32::from_bits(VIDEO_SPEED.load(Ordering::Relaxed))
+}
+
+fn save_video_speed(speed: f32) {
+    VIDEO_SPEED.store(speed.to_bits(), Ordering::Relaxed);
+}
+
 pub(super) struct Viewer {
     pub chat: Jid,
     /// Ids of every viewable message in the chat, oldest first.
     pub items: Vec<MessageId>,
     pub index: usize,
+    pub speed: f32,
 }
 
 impl Viewer {
@@ -42,7 +56,12 @@ impl Celer {
             .map(|m| m.id.clone())
             .collect();
         let Some(index) = items.iter().position(|i| i == id) else { return };
-        self.set_overlay(Some(Overlay::Viewer(Viewer { chat: chat.clone(), items, index })));
+        self.set_overlay(Some(Overlay::Viewer(Viewer {
+            chat: chat.clone(),
+            items,
+            index,
+            speed: saved_video_speed(),
+        })));
         window.focus(&self.viewer_focus, cx);
         self.show_current(cx);
     }
@@ -70,12 +89,17 @@ impl Celer {
     fn show_current(&mut self, cx: &mut Context<Self>) {
         self.playing.borrow_mut().take();
         let Some(v) = self.viewer() else { return };
-        let (chat, id) = (v.chat.clone(), v.current().clone());
+        let (chat, id, speed) = (v.chat.clone(), v.current().clone(), v.speed);
         let Some(media) = self.session.store.message(&chat, &id).and_then(|m| m.media.clone()) else { return };
         match media.file.as_ref().filter(|f| f.exists()) {
             Some(file) if matches!(media.kind, MediaKind::Video | MediaKind::Gif) => {
                 let file = file.clone();
                 self.play_video(&chat, &id, &file, Some(media.kind));
+                if media.kind == MediaKind::Video
+                    && let Some(p) = self.playing.borrow_mut().as_mut()
+                {
+                    p.player.set_speed(speed);
+                }
             }
             Some(_) => {}
             None => {
@@ -98,6 +122,32 @@ impl Celer {
     fn toggle_video(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.playing.borrow_mut().as_mut() {
             p.player.toggle();
+        }
+        cx.notify();
+    }
+
+    fn seek_video(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if let Some(p) = self.playing.borrow_mut().as_mut() {
+            p.player.seek(fraction);
+            cx.notify();
+        }
+    }
+
+    fn seek_video_by(&mut self, delta_seconds: f64, cx: &mut Context<Self>) {
+        if let Some(p) = self.playing.borrow_mut().as_mut() {
+            p.player.seek_by(delta_seconds);
+            cx.notify();
+        }
+    }
+
+    fn cycle_video_speed(&mut self, cx: &mut Context<Self>) {
+        let next = self.viewer().map(|v| seek::next_speed(v.speed)).unwrap_or(1.0);
+        if let Some(v) = self.viewer_mut() {
+            v.speed = next;
+        }
+        save_video_speed(next);
+        if let Some(p) = self.playing.borrow_mut().as_mut() {
+            p.player.set_speed(next);
         }
         cx.notify();
     }
@@ -133,11 +183,16 @@ impl Celer {
     }
 
     fn on_viewer_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let unmodified = !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt;
         match event.keystroke.key.as_str() {
             "escape" => self.close_viewer(window, cx),
             "left" => self.step(-1, cx),
             "right" => self.step(1, cx),
             "space" => self.toggle_video(cx),
+            "j" if unmodified => self.seek_video_by(-5.0, cx),
+            "l" if unmodified => self.seek_video_by(5.0, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -182,16 +237,33 @@ impl Celer {
         let is_video = matches!(media.kind, MediaKind::Video | MediaKind::Gif);
         let file = media.file.clone().filter(|f| f.exists());
         let mut stage = div().relative().flex().flex_1().min_h_0().items_center().justify_center().px(px(72.)).py_4();
+        struct VideoPlayback {
+            playing: bool,
+            progress: f32,
+            elapsed: u32,
+            total: u32,
+            speed: f32,
+            allow_speed: bool,
+        }
         let mut playback = None;
         if is_video
             && let Some(p) = self.playing.borrow_mut().as_mut().filter(|p| p.chat == v.chat && p.id == message.id)
             && let Some(frame) = p.player.frame()
         {
             let playing = p.player.is_playing();
-            if playing {
+            if p.player.needs_frame() {
                 window.request_animation_frame();
             }
-            playback = Some((playing, p.player.progress(), p.player.remaining()));
+            let total = p.player.duration();
+            let total = if total > 0 { total } else { media.seconds.unwrap_or(0) };
+            playback = Some(VideoPlayback {
+                playing,
+                progress: p.player.progress(),
+                elapsed: p.player.elapsed().min(total),
+                total,
+                speed: p.player.speed(),
+                allow_speed: media.kind == MediaKind::Video,
+            });
             stage = stage.child(
                 div()
                     .id("viewer-video")
@@ -276,26 +348,50 @@ impl Celer {
             });
 
         // Video controls.
-        let controls = playback.map(|(playing, progress, remaining)| {
+        let controls = playback.map(|pb| {
+            let seek_view = cx.entity().downgrade();
+            let speed_view = cx.entity().downgrade();
             div()
                 .flex()
                 .items_center()
                 .gap_3()
                 .w(px(560.))
                 .child(
-                    round_button("viewer-play", if playing { Icon::Pause } else { Icon::Play })
-                        .tooltip(tip_key(if playing { "Pause" } else { "Play" }, "Space"))
+                    round_button("viewer-play", if pb.playing { Icon::Pause } else { Icon::Play })
+                        .flex_none()
+                        .tooltip(tip_key(if pb.playing { "Pause" } else { "Play" }, "Space"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx))),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .h(px(4.))
-                        .rounded_full()
-                        .bg(rgba(0xffffff_40))
-                        .child(div().h_full().w(relative(progress)).rounded_full().bg(white)),
+                    div().flex_1().min_w_0().child(seek::seek_bar(
+                        "viewer-seek",
+                        pb.progress,
+                        rgba(0xffffff_40),
+                        white,
+                        4.,
+                        move |fraction, _, cx| {
+                            let _ = seek_view.update(cx, |this, cx| this.seek_video(fraction, cx));
+                        },
+                    )),
                 )
-                .child(div().text_sm().text_color(dim).child(format!("-{}", format_duration(remaining))))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(dim)
+                        .child(format!("{} / {}", format_duration(pb.elapsed), format_duration(pb.total))),
+                )
+                .when(pb.allow_speed, |el| {
+                    el.child(seek::speed_chip(
+                        "viewer-speed",
+                        pb.speed,
+                        white,
+                        rgba(0xffffff_26),
+                        move |_, cx| {
+                            let _ = speed_view.update(cx, |this, cx| this.cycle_video_speed(cx));
+                        },
+                    ))
+                })
         });
 
         Some(

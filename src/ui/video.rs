@@ -25,6 +25,9 @@ pub struct VideoPlayer {
     output: Retained<AVPlayerItemVideoOutput>,
     frame: Option<Retained<CVPixelBuffer>>,
     looping: bool,
+    speed: f32,
+    /// Frames to keep polling after a seek while paused so the new picture arrives.
+    seek_settle_frames: u8,
 }
 
 impl VideoPlayer {
@@ -57,7 +60,15 @@ impl VideoPlayer {
                 player.setMuted(true);
             }
             player.play();
-            Some(Self { player, item, output, frame: None, looping })
+            Some(Self {
+                player,
+                item,
+                output,
+                frame: None,
+                looping,
+                speed: 1.0,
+                seek_settle_frames: 0,
+            })
         }
     }
 
@@ -71,7 +82,10 @@ impl VideoPlayer {
                     self.output.copyPixelBufferForItemTime_itemTimeForDisplay(now, &mut display_time)
                 {
                     self.frame = Some(buffer);
+                    self.seek_settle_frames = 0;
                 }
+            } else if self.seek_settle_frames > 0 {
+                self.seek_settle_frames -= 1;
             }
             if self.looping && self.finished() {
                 self.player.seekToTime(kCMTimeZero);
@@ -85,16 +99,67 @@ impl VideoPlayer {
         unsafe { self.player.rate() != 0.0 }
     }
 
+    /// Whether the view should request another animation frame (playing, or
+    /// waiting for a paused seek to decode its target frame).
+    pub fn needs_frame(&self) -> bool {
+        self.is_playing() || self.seek_settle_frames > 0
+    }
+
     pub fn toggle(&mut self) {
         unsafe {
             if self.is_playing() {
                 self.player.pause();
             } else {
                 if self.finished() {
-                    self.player.seekToTime(kCMTimeZero);
+                    self.player.seekToTime_toleranceBefore_toleranceAfter(
+                        kCMTimeZero,
+                        kCMTimeZero,
+                        kCMTimeZero,
+                    );
                 }
-                self.player.play();
+                self.player.setRate(self.speed);
             }
+        }
+    }
+
+    /// Seeks precisely to `fraction` (0..=1) of the video's duration.
+    pub fn seek(&mut self, fraction: f32) {
+        let duration = self.duration_secs();
+        if duration > 0.0 {
+            self.seek_to_seconds(duration * f64::from(fraction.clamp(0.0, 1.0)));
+        }
+    }
+
+    /// Seeks forward or backward by `delta_seconds`, clamped to `[0, duration]`.
+    pub fn seek_by(&mut self, delta_seconds: f64) {
+        let duration = self.duration_secs();
+        if duration > 0.0 {
+            let position = unsafe { seconds(self.player.currentTime()) };
+            self.seek_to_seconds((position + delta_seconds).clamp(0.0, duration));
+        }
+    }
+
+    fn seek_to_seconds(&mut self, target_seconds: f64) {
+        unsafe {
+            let target = CMTime::with_seconds(target_seconds, 600);
+            self.player.seekToTime_toleranceBefore_toleranceAfter(target, kCMTimeZero, kCMTimeZero);
+        }
+        self.seek_settle_frames = 15;
+    }
+
+    /// The configured playback speed (1.0 for looping GIFs).
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    /// Sets the playback speed. Looping GIFs stay at 1×.
+    pub fn set_speed(&mut self, speed: f32) {
+        if self.looping || !speed.is_finite() || speed <= 0.0 {
+            return;
+        }
+        self.speed = speed;
+        if self.is_playing() {
+            unsafe { self.player.setRate(speed) };
         }
     }
 
@@ -104,10 +169,20 @@ impl VideoPlayer {
         if duration > 0.0 { (position / duration).clamp(0.0, 1.0) as f32 } else { 0.0 }
     }
 
-    /// Seconds remaining, for the time label.
-    pub fn remaining(&self) -> u32 {
+    /// Seconds elapsed, for the time label.
+    pub fn elapsed(&self) -> u32 {
         let (position, duration) = unsafe { (seconds(self.player.currentTime()), seconds(self.item.duration())) };
-        (duration - position).max(0.0).round() as u32
+        let clamped = if duration > 0.0 { position.clamp(0.0, duration) } else { position.max(0.0) };
+        clamped.round() as u32
+    }
+
+    /// Total duration in seconds, for the time label.
+    pub fn duration(&self) -> u32 {
+        self.duration_secs().max(0.0).round() as u32
+    }
+
+    fn duration_secs(&self) -> f64 {
+        unsafe { seconds(self.item.duration()) }
     }
 
     fn finished(&self) -> bool {

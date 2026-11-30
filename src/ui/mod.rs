@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -126,6 +126,8 @@ pub struct Celer {
     playing: Rc<RefCell<Option<Playing>>>,
     /// The voice note or audio file playing inline (also shared with rows).
     voice: Rc<RefCell<Option<VoicePlaying>>>,
+    /// Playback speed for voice notes this session (shared across notes).
+    voice_speed: Rc<Cell<f32>>,
     focus_handle: FocusHandle,
     /// A save is scheduled or being written.
     save_pending: bool,
@@ -275,6 +277,7 @@ impl Celer {
             previews_requested: HashSet::new(),
             playing: Rc::new(RefCell::new(None)),
             voice: Rc::new(RefCell::new(None)),
+            voice_speed: Rc::new(Cell::new(1.0)),
             gif_players: Rc::new(RefCell::new(Vec::new())),
             composer_state: ComposerState::default(),
             reaction_picker: Rc::new(RefCell::new(None)),
@@ -657,7 +660,8 @@ impl Celer {
             let source = path.clone();
             let playable = cx.background_executor().spawn(async move { audio::playable(&source) }).await;
             let _ = this.update(cx, |this, cx| {
-                match playable.as_deref().and_then(audio::AudioPlayer::play) {
+                let speed = this.voice_speed.get();
+                match playable.as_deref().and_then(|p| audio::AudioPlayer::play(p, speed)) {
                     Some(player) => *this.voice.borrow_mut() = Some(VoicePlaying { chat, id, player }),
                     None => open_path(&path),
                 }
@@ -1220,7 +1224,11 @@ impl Celer {
                 let quick: Rc<Vec<SharedString>> =
                     Rc::new(self.session.store.quick_reactions().into_iter().map(SharedString::from).collect());
                 // Only rows near the viewport are built and measured.
-                let players = RowPlayers { gifs: self.gif_players.clone(), voice: self.voice.clone() };
+                let players = RowPlayers {
+                    gifs: self.gif_players.clone(),
+                    voice: self.voice.clone(),
+                    voice_speed: self.voice_speed.clone(),
+                };
                 list(conversation.list.clone(), move |ix, window, _| {
                     let open = picker.borrow().clone();
                     message_row(&rows[ix], &chat_jid, &view, open.as_ref(), &quick, &players, window)
@@ -2005,6 +2013,7 @@ struct Playing {
 struct RowPlayers {
     gifs: Rc<RefCell<GifPlayers>>,
     voice: Rc<RefCell<Option<VoicePlaying>>>,
+    voice_speed: Rc<Cell<f32>>,
 }
 
 /// A voice note or audio file playing (or paused) inline.
@@ -2622,7 +2631,7 @@ fn message_row_inner(
                                 // This message's player, if it's the one loaded.
                                 let voice = &players.voice;
                                 let active = voice.borrow().as_ref().is_some_and(|v| v.chat == *chat && v.id == *id);
-                                active.then(|| voice.clone())
+                                active.then(|| (voice.clone(), players.voice_speed.clone()))
                             })),
                     )
                     .when_some(m.caption.clone(), |el, caption| {
@@ -3019,19 +3028,30 @@ fn media_overlay(m: &MediaRow) -> impl IntoElement {
     layer
 }
 
+/// The active voice player and the session-wide speed cell.
+type VoiceControls = (Rc<RefCell<Option<VoicePlaying>>>, Rc<Cell<f32>>);
+
 /// Voice notes, audio files and documents: an icon, a title and a status.
-/// `voice`: this message's audio player, when it's the one loaded; the card
-/// then shows play/pause, a progress bar and the time, updated live.
-fn media_card(m: &MediaRow, on_accent: bool, voice: Option<Rc<RefCell<Option<VoicePlaying>>>>) -> AnyElement {
+/// `voice`: this message's audio player and the session speed, when it's the
+/// one loaded; the card then shows play/pause, a seekable bar, speed and time.
+fn media_card(m: &MediaRow, on_accent: bool, voice: Option<VoiceControls>) -> AnyElement {
     use gpui::AnimationExt;
-    let Some(voice) = voice else { return media_card_at(m, on_accent, None).into_any_element() };
+    let Some((voice, speed)) = voice else { return media_card_at(m, on_accent, None).into_any_element() };
     let m = m.clone();
     // Re-render the card from the player's state a few times a second.
     div()
         .with_animation("voice-card", gpui::Animation::new(std::time::Duration::from_secs(1)).repeat().with_max_fps(15.), move |el, _| {
             let state = voice.borrow().as_ref().map(|v| {
                 let (at, total) = v.player.position();
-                VoiceState { playing: v.player.is_playing(), progress: v.player.progress(), at, total }
+                VoiceState {
+                    playing: v.player.is_playing(),
+                    progress: v.player.progress(),
+                    at,
+                    total,
+                    speed: speed.get(),
+                    player: voice.clone(),
+                    voice_speed: speed.clone(),
+                }
             });
             el.child(media_card_at(&m, on_accent, state))
         })
@@ -3039,12 +3059,15 @@ fn media_card(m: &MediaRow, on_accent: bool, voice: Option<Rc<RefCell<Option<Voi
 }
 
 /// Where an inline voice note is.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct VoiceState {
     playing: bool,
     progress: f32,
     at: f64,
     total: f64,
+    speed: f32,
+    player: Rc<RefCell<Option<VoicePlaying>>>,
+    voice_speed: Rc<Cell<f32>>,
 }
 
 fn clock(secs: f64) -> String {
@@ -3059,12 +3082,18 @@ fn media_card_at(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>) -> im
     } else {
         (theme::text_primary(), theme::text_secondary(), theme::divider())
     };
+    let (chip_fg, chip_bg) = if on_accent {
+        (rgb(0xffffff), rgba(0xffffff_33))
+    } else {
+        (theme::text_primary(), theme::divider())
+    };
+    let fill = if on_accent { rgb(0xffffff) } else { theme::accent() };
     let (lead, title, detail): (Icon, SharedString, Option<SharedString>) = match m.kind {
         MediaKind::Voice => (Icon::Mic, "Voice message".into(), m.duration.clone()),
         MediaKind::Audio => (Icon::Play, m.title.clone().unwrap_or("Audio".into()), m.duration.clone()),
         _ => (Icon::File, m.title.clone().unwrap_or("Document".into()), m.detail.clone()),
     };
-    let action = if let Some(v) = voice {
+    let action = if let Some(v) = voice.as_ref() {
         Some(if v.playing { Icon::Pause } else { Icon::Play })
     } else if m.unavailable {
         Some(Icon::Alert)
@@ -3111,26 +3140,41 @@ fn media_card_at(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>) -> im
                 .flex_1()
                 .min_w_0()
                 .child(div().truncate().text_sm().text_color(title_color).child(title))
-                .when_some(voice, |el, v| {
-                    // Progress through the clip.
+                .when_some(voice.clone(), |el, v| {
+                    let player = v.player.clone();
                     el.child(
-                        div().mt(px(5.)).h(px(3.)).w_full().rounded_full().bg(edge).child(
-                            div()
-                                .h_full()
-                                .w(relative(v.progress.max(0.02)))
-                                .rounded_full()
-                                .bg(if on_accent { rgb(0xffffff) } else { theme::accent() }),
-                        ),
+                        seek::seek_bar("voice-seek", v.progress, edge, fill, 3., move |fraction, _, _| {
+                            if let Some(playing) = player.borrow().as_ref() {
+                                playing.player.seek(fraction);
+                            }
+                        }),
                     )
                 })
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(detail_color)
-                        .child(match voice {
-                            Some(v) => SharedString::from(format!("{} / {}", clock(v.at), clock(v.total))),
-                            None if m.unavailable => SharedString::from("No longer available"),
-                            None => detail.unwrap_or_default(),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(detail_color)
+                                .child(match voice.as_ref() {
+                                    Some(v) => SharedString::from(format!("{} / {}", clock(v.at), clock(v.total))),
+                                    None if m.unavailable => SharedString::from("No longer available"),
+                                    None => detail.unwrap_or_default(),
+                                }),
+                        )
+                        .when_some(voice, |el, v| {
+                            let player = v.player.clone();
+                            let voice_speed = v.voice_speed.clone();
+                            el.child(seek::speed_chip("voice-speed", v.speed, chip_fg, chip_bg, move |_, _| {
+                                let next = seek::next_speed(voice_speed.get());
+                                voice_speed.set(next);
+                                if let Some(playing) = player.borrow().as_ref() {
+                                    playing.player.set_speed(next);
+                                }
+                            }))
                         }),
                 ),
         )

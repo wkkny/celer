@@ -46,11 +46,14 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    /// Loads `path` and starts playing it.
-    pub fn play(path: &Path) -> Option<Self> {
+    /// Loads `path` and starts playing it at `speed` (AVAudioPlayer `rate`).
+    /// `enableRate` must be set before `prepareToPlay` for the rate to stick.
+    pub fn play(path: &Path, speed: f32) -> Option<Self> {
         unsafe {
             let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
             let player = AVAudioPlayer::initWithContentsOfURL_error(AVAudioPlayer::alloc(), &url).ok()?;
+            player.setEnableRate(true);
+            player.setRate(speed);
             player.prepareToPlay();
             player.play().then_some(Self { player })
         }
@@ -79,6 +82,19 @@ impl AudioPlayer {
     pub fn progress(&self) -> f32 {
         let (at, total) = self.position();
         if total > 0. { (at / total).clamp(0., 1.) as f32 } else { 0. }
+    }
+
+    /// Jump to `fraction` (0..=1) of the clip's duration.
+    pub fn seek(&self, fraction: f32) {
+        unsafe {
+            let total = self.player.duration();
+            self.player.setCurrentTime(total * f64::from(fraction.clamp(0., 1.)));
+        }
+    }
+
+    /// Change playback rate (requires `enableRate`, set in [`play`](Self::play)).
+    pub fn set_speed(&self, speed: f32) {
+        unsafe { self.player.setRate(speed) }
     }
 
     pub fn stop(&self) {
