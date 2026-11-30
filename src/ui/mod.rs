@@ -1807,6 +1807,17 @@ fn notify_prefs(settings: &crate::ui::settings::Settings) -> NotifyPrefs {
     }
 }
 
+/// A media caption, unless it only repeats the file name (WhatsApp fills
+/// documents' captions with their name), which the card already shows.
+fn caption_worth_showing(media: &Media) -> Option<String> {
+    let caption = media.caption.as_deref()?.trim();
+    let repeats_name = media.file_name.as_deref().is_some_and(|name| {
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        caption.eq_ignore_ascii_case(name) || caption.eq_ignore_ascii_case(stem)
+    });
+    (!caption.is_empty() && !repeats_name).then(|| caption.to_string())
+}
+
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_string()
 }
@@ -2235,7 +2246,7 @@ impl MediaRow {
             duration: media.seconds.map(|s| format_duration(s).into()),
             title: media.file_name.clone().map(Into::into),
             detail: detail.filter(|d| !d.is_empty()).map(Into::into),
-            caption: media.caption.clone().map(Into::into),
+            caption: caption_worth_showing(media).map(Into::into),
         }
     }
 
@@ -3245,3 +3256,35 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Celer>) -> AnyElemen
         .into_any_element()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(name: &str, caption: &str) -> Media {
+        Media {
+            kind: MediaKind::Document,
+            mimetype: None,
+            file_name: Some(name.into()),
+            file_length: None,
+            seconds: None,
+            width: None,
+            height: None,
+            caption: Some(caption.into()),
+            latitude: None,
+            longitude: None,
+            thumbnail: None,
+            file: None,
+            source: None,
+            unavailable: false,
+        }
+    }
+
+    #[test]
+    fn a_caption_that_repeats_the_file_name_is_hidden() {
+        assert_eq!(caption_worth_showing(&document("nt0411261204.pdf", "nt0411261204.pdf")), None);
+        assert_eq!(caption_worth_showing(&document("Report.pdf", "report")), None);
+        assert_eq!(caption_worth_showing(&document("Report.pdf", "  ")), None);
+        assert_eq!(caption_worth_showing(&document("Report.pdf", "Final draft")), Some("Final draft".into()));
+    }
+}
