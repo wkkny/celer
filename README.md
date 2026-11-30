@@ -96,7 +96,7 @@ To unlink this Mac, click **Log out** in the sidebar footer or in **Settings > A
 
 Prebuilt Apple Silicon macOS bundles are published on GitHub Releases across two channels that share a single increasing CI build number:
 
-- **dev:** Every push to `main` replaces a single rolling prerelease tagged `dev`.
+- **dev:** Every push to the `develop` branch replaces a single rolling prerelease tagged `dev`. Work lands on `develop` first; `main` gets it once it is ready for a stable release.
 - **stable:** Pushing a `v*` tag (for example `v0.2.0`) publishes a regular release for that version.
 
 Each release contains `Celer.zip` (`Celer.app`) and a `latest.json` manifest used by the in-app updater (`releases/latest/download/latest.json` for `stable`, `releases/download/dev/latest.json` for `dev`).
