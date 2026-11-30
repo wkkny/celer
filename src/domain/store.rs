@@ -9,7 +9,6 @@ use crate::domain::model::{
     Chat, Delivery, HistoryChat, Jid, Media, MediaKind, Message, MessageId, NameKind, Reaction,
     Reactor, WaMessage,
 };
-use crate::storage::now;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Store {
@@ -163,19 +162,19 @@ impl Store {
     }
 
     /// Chats whose profile picture hasn't been checked in the last day.
-    pub fn stale_avatars(&self) -> Vec<Jid> {
-        let cutoff = now() - 24 * 60 * 60;
+    pub fn stale_avatars(&self, now: i64) -> Vec<Jid> {
+        let cutoff = now - 24 * 60 * 60;
         let mut chats: Vec<&Chat> = self
             .chats
             .values()
-            .filter(|c| c.avatar_checked < cutoff || c.avatar.as_ref().is_some_and(|p| !p.exists()))
+            .filter(|c| c.avatar_checked < cutoff)
             .collect();
         // Most recently active first, so the visible rows fill in first.
         chats.sort_by_key(|c| std::cmp::Reverse(c.last_timestamp()));
         chats.into_iter().map(|c| c.jid.clone()).collect()
     }
 
-    pub fn set_avatar(&mut self, jid: &Jid, path: Option<PathBuf>) {
+    pub fn set_avatar(&mut self, jid: &Jid, path: Option<PathBuf>, now: i64) {
         if !self.chats.contains_key(jid) {
             return;
         }
@@ -183,7 +182,7 @@ impl Store {
         self.touch_avatars();
         if let Some(chat) = self.chats.get_mut(jid) {
             chat.avatar = path;
-            chat.avatar_checked = now();
+            chat.avatar_checked = now;
         }
     }
 
@@ -248,7 +247,7 @@ impl Store {
             // Sendable: we have the file, or a CDN reference not yet known to
             // have expired.
             .filter(|(_, _, media)| {
-                media.file.as_ref().is_some_and(|f| f.exists()) || (media.source.is_some() && !media.unavailable)
+                media.file.is_some() || (media.source.is_some() && !media.unavailable)
             })
             .collect();
         found.sort_by_key(|(ts, _, _)| std::cmp::Reverse(*ts));
@@ -401,7 +400,7 @@ impl Store {
     /// (name, phone number, picture) of the linked account.
     pub fn profile(&self) -> (Option<String>, Option<String>, Option<PathBuf>) {
         let phone = self.me.iter().find_map(|j| j.phone());
-        (self.me_name.clone(), phone, self.me_avatar.clone().filter(|p| p.exists()))
+        (self.me_name.clone(), phone, self.me_avatar.clone())
     }
 
     pub fn set_me(&mut self, jids: Vec<Jid>) {
@@ -574,18 +573,20 @@ impl Store {
         true
     }
 
-    /// "Delete for everyone": keep a placeholder, drop everything else
-    /// (including any downloaded file).
-    pub fn mark_deleted(&mut self, chat: &Jid, id: &MessageId) -> bool {
-        {
-            let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *id)) else {
-                return false;
-            };
-            if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()) {
-                let _ = std::fs::remove_file(file);
-            }
-            if let Some(thumb) = m.media.as_ref().and_then(|media| media.thumbnail.clone()) {
-                let _ = std::fs::remove_file(thumb);
+    /// "Delete for everyone": keep a placeholder, drop everything else.
+    /// Returns any local media/thumbnail files for the shell to delete,
+    /// or `None` if the message wasn't found.
+    pub fn mark_deleted(&mut self, chat: &Jid, id: &MessageId) -> Option<Vec<PathBuf>> {
+        let files = {
+            let m = self.chats.get_mut(chat)?.messages.iter_mut().rev().find(|m| m.id == *id)?;
+            let mut files = Vec::new();
+            if let Some(media) = m.media.as_ref() {
+                if let Some(file) = &media.file {
+                    files.push(file.clone());
+                }
+                if let Some(thumb) = &media.thumbnail {
+                    files.push(thumb.clone());
+                }
             }
             m.deleted = true;
             m.text.clear();
@@ -593,9 +594,10 @@ impl Store {
             m.link = None;
             m.quote = None;
             m.reactions.clear();
-        }
+            files
+        };
         self.touch_chat(chat);
-        true
+        Some(files)
     }
 
     /// "Delete for me" elsewhere: the message disappears entirely.
@@ -1056,7 +1058,7 @@ mod tests {
         assert!(store.message(&id, &mid("m")).unwrap().edited);
         assert_eq!(store.message(&id, &mid("m")).unwrap().media.as_ref().unwrap().caption.as_deref(), Some("edited"));
 
-        assert!(store.mark_deleted(&id, &mid("m")));
+        assert_eq!(store.mark_deleted(&id, &mid("m")), Some(Vec::new()));
         let del = store.message(&id, &mid("m")).unwrap();
         assert!(del.deleted);
         assert!(del.text.is_empty());
@@ -1230,9 +1232,51 @@ mod tests {
         let id = jid("a@s.whatsapp.net");
         store.ensure_chat(&id);
         let before = store.avatar_revision();
-        store.set_avatar(&id, Some(PathBuf::from("/tmp/x.jpg")));
+        store.set_avatar(&id, Some(PathBuf::from("/tmp/x.jpg")), 1_000);
         assert!(store.avatar_revision() > before);
         assert!(store.chat_revision(&id) > 0);
+        assert_eq!(store.get(&id).unwrap().avatar_checked, 1_000);
+    }
+
+    #[test]
+    fn stale_avatars_uses_passed_time() {
+        let mut store = Store::default();
+        let a = jid("a@s.whatsapp.net");
+        let b = jid("b@s.whatsapp.net");
+        store.add_live(wa_msg(a.as_str(), "1", "hi", 10, false), false);
+        store.add_live(wa_msg(b.as_str(), "2", "hi", 20, false), false);
+
+        let t0 = 1_000_000;
+        let day = 24 * 60 * 60;
+        // Never checked (avatar_checked == 0): both stale, newest chat first.
+        assert_eq!(store.stale_avatars(t0), vec![b.clone(), a.clone()]);
+
+        // Checking `b` at `t0` makes it fresh for 24 hours.
+        store.set_avatar(&b, Some(PathBuf::from("/tmp/b.jpg")), t0);
+        assert_eq!(store.stale_avatars(t0), vec![a.clone()]);
+        assert_eq!(store.stale_avatars(t0 + day), vec![a.clone()]);
+        // One second past the 24h window, `b` is stale again.
+        assert_eq!(store.stale_avatars(t0 + day + 1), vec![b.clone(), a.clone()]);
+    }
+
+    #[test]
+    fn mark_deleted_returns_media_and_thumbnail_paths() {
+        let mut store = Store::default();
+        let id = jid("1@s.whatsapp.net");
+        let file = PathBuf::from("/tmp/wpui-media.jpg");
+        let thumb = PathBuf::from("/tmp/wpui-thumb.jpg");
+        let mut m = msg("m", "photo", 1, false);
+        let mut med = media(MediaKind::Image);
+        med.file = Some(file.clone());
+        med.thumbnail = Some(thumb.clone());
+        m.media = Some(med);
+        store.add_local(&id, m);
+
+        assert_eq!(store.mark_deleted(&id, &mid("missing")), None);
+        assert_eq!(store.mark_deleted(&id, &mid("m")), Some(vec![file, thumb]));
+        let del = store.message(&id, &mid("m")).unwrap();
+        assert!(del.deleted);
+        assert!(del.media.is_none());
     }
 
     #[test]
@@ -1281,7 +1325,7 @@ mod tests {
         store.add_live(wa_msg(a.as_str(), "1", "x", 10, false), false);
         store.add_live(wa_msg(b.as_str(), "2", "y", 20, false), false);
         let (ra, rb) = (store.chat_revision(&a), store.chat_revision(&b));
-        assert!(store.mark_deleted(&a, &MessageId::new("1")));
+        assert!(store.mark_deleted(&a, &MessageId::new("1")).is_some());
         assert!(store.chat_revision(&a) > ra);
         assert_eq!(store.chat_revision(&b), rb);
         let rb = store.chat_revision(&b);

@@ -137,7 +137,7 @@ impl Wpui {
                     url: text::link_target(raw),
                     title,
                     who: who.clone(),
-                    when: text::list_time(m.timestamp),
+                    when: format::list_time(m.timestamp),
                 });
             }
         }

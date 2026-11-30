@@ -262,7 +262,7 @@ fn finish_sync_sets_linked() {
             percent: None,
         }),
     );
-    let effects = s.finish_sync();
+    let effects = s.finish_sync(NOW);
     assert_eq!(s.link, Link::Linked);
     assert_eq!(s.next_deadline(), None);
     assert!(ends_with_redraw(&effects));
@@ -1067,18 +1067,54 @@ fn request_avatars_once_per_chat_until_reset() {
     let mut s = session(store, Link::Linked);
     s.connection = Connection::Online;
 
-    let first = s.request_avatars().expect("FetchAvatars");
+    let first = s.request_avatars(NOW).expect("FetchAvatars");
     match first {
         Effect::Wa(WaCommand::FetchAvatars(ids)) => {
             assert_eq!(ids, vec![jid(chat)]);
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(s.request_avatars().is_none());
+    assert!(s.request_avatars(NOW).is_none());
 
     s.reset_avatar_requests();
-    let again = s.request_avatars().expect("FetchAvatars after reset");
+    let again = s.request_avatars(NOW).expect("FetchAvatars after reset");
     assert!(matches!(again, Effect::Wa(WaCommand::FetchAvatars(_))));
+}
+
+#[test]
+fn deleted_event_emits_remove_file_for_media_and_thumbnail_before_save() {
+    let chat = "1@s.whatsapp.net";
+    let file = PathBuf::from("/tmp/wpui-deleted-media.mp4");
+    let thumb = PathBuf::from("/tmp/wpui-deleted-thumb.jpg");
+    let mut store = Store::default();
+    let mut m = wa_msg(chat, "m1", "clip", NOW - 10, false);
+    let mut med = media(MediaKind::Video);
+    med.file = Some(file.clone());
+    med.thumbnail = Some(thumb.clone());
+    m.media = Some(med);
+    store.add_live(m, true);
+
+    let mut s = session(store, Link::Linked);
+    let _ = s.badge();
+
+    let effects = s.apply(
+        WaEvent::Deleted { chat: jid(chat), id: mid("m1") },
+        &ctx(Some(chat), true, NOW),
+    );
+    let file_pos = effects.iter().position(|e| e == &Effect::RemoveFile(file.clone())).expect("RemoveFile(file)");
+    let thumb_pos = effects.iter().position(|e| e == &Effect::RemoveFile(thumb.clone())).expect("RemoveFile(thumb)");
+    let save_pos = effects.iter().position(|e| e == &Effect::Save).expect("Save");
+    assert!(file_pos < save_pos);
+    assert!(thumb_pos < save_pos);
+    assert!(ends_with_redraw(&effects));
+
+    // Missing message: neither RemoveFile nor Save.
+    let missing = s.apply(
+        WaEvent::Deleted { chat: jid(chat), id: mid("nope") },
+        &ctx(Some(chat), true, NOW),
+    );
+    assert!(!missing.iter().any(|e| matches!(e, Effect::RemoveFile(_) | Effect::Save)));
+    assert!(ends_with_redraw(&missing));
 }
 
 #[test]

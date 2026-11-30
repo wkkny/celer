@@ -266,7 +266,7 @@ impl Session {
         if self.sync_deadline().is_some_and(|deadline| deadline <= ctx.at) {
             self.link = Link::Linked;
             if self.connection == Connection::Online
-                && let Some(effect) = self.request_avatars()
+                && let Some(effect) = self.request_avatars(ctx.now)
             {
                 effects.push(effect);
             }
@@ -476,7 +476,11 @@ impl Session {
                     // Not yet on the server: nothing to tell anyone, just drop it.
                     let sent = !m.id.as_str().starts_with("local-");
                     if everyone && sent {
-                        self.store.mark_deleted(&chat, &id);
+                        if let Some(files) = self.store.mark_deleted(&chat, &id) {
+                            for file in files {
+                                effects.push(Effect::RemoveFile(file));
+                            }
+                        }
                         effects.push(Effect::Wa(WaCommand::DeleteForEveryone { chat, id }));
                     } else {
                         if let Some(file) = m
@@ -688,7 +692,10 @@ impl Session {
             }
             WaEvent::Me(jids) => self.store.set_me(jids),
             WaEvent::Deleted { chat, id } => {
-                if self.store.mark_deleted(&chat, &id) {
+                if let Some(files) = self.store.mark_deleted(&chat, &id) {
+                    for file in files {
+                        effects.push(Effect::RemoveFile(file));
+                    }
                     effects.push(Effect::Save);
                 }
             }
@@ -771,7 +778,7 @@ impl Session {
                 }
             }
             WaEvent::Avatar { chat, path } => {
-                self.store.set_avatar(&chat, path);
+                self.store.set_avatar(&chat, path, ctx.now);
                 effects.push(Effect::Save);
             }
             WaEvent::MediaDownloaded { chat, id, path } => {
@@ -807,7 +814,7 @@ impl Session {
         if may_add_chats
             && self.connection == Connection::Online
             && matches!(self.link, Link::Linked)
-            && let Some(effect) = self.request_avatars()
+            && let Some(effect) = self.request_avatars(ctx.now)
         {
             effects.push(effect);
         }
@@ -820,10 +827,10 @@ impl Session {
 
     /// Asks for profile pictures of chats that don't have a fresh one yet,
     /// each at most once per session.
-    pub fn request_avatars(&mut self) -> Option<Effect> {
+    pub fn request_avatars(&mut self, now: i64) -> Option<Effect> {
         let wanted: Vec<Jid> = self
             .store
-            .stale_avatars()
+            .stale_avatars(now)
             .into_iter()
             .filter(|jid| self.avatars_requested.insert(jid.clone()))
             .collect();
@@ -844,11 +851,11 @@ impl Session {
     }
 
     /// Leave the sync screen (timer ran out, or the user skipped it).
-    pub fn finish_sync(&mut self) -> Vec<Effect> {
+    pub fn finish_sync(&mut self, now: i64) -> Vec<Effect> {
         let mut effects = Vec::new();
         self.link = Link::Linked;
         if self.connection == Connection::Online
-            && let Some(effect) = self.request_avatars()
+            && let Some(effect) = self.request_avatars(now)
         {
             effects.push(effect);
         }

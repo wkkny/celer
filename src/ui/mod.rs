@@ -21,6 +21,7 @@ pub(crate) mod theme;
 pub(crate) mod tooltip;
 pub(crate) mod video;
 
+mod format;
 mod layers;
 mod links;
 mod palette;
@@ -37,6 +38,7 @@ use layers::{ComposerState, Overlay, SidePanel};
 use panels::SidebarMode;
 
 use crate::domain::store::Store;
+use crate::storage::sqlite::Saver;
 use crate::domain::text;
 use crate::storage::paths;
 use crate::storage;
@@ -119,7 +121,10 @@ pub struct Wpui {
     /// The video playing inline, shared with the message list's row renderer.
     playing: Rc<RefCell<Option<Playing>>>,
     focus_handle: FocusHandle,
+    /// A save is scheduled or being written.
     save_pending: bool,
+    /// What's already on disk, so saves write only the chats that changed.
+    saver: Saver,
     /// "Log out" was clicked once and is waiting for a confirming click.
     confirm_logout: bool,
     /// Sleeps until the session's next deadline, then ticks it.
@@ -237,6 +242,7 @@ impl Wpui {
         });
 
         let store = Store::load();
+        let saver = Saver::new(&store);
         // With an existing session we expect to connect straight away; show
         // the chat list (with a "Connecting…" banner) rather than a blank QR page.
         let link = if wa::session_path().exists() { Link::Linked } else { Link::Starting };
@@ -284,6 +290,7 @@ impl Wpui {
             pending_number: None,
             focus_handle: cx.focus_handle(),
             save_pending: false,
+            saver,
             confirm_logout: false,
             wake: None,
             _events: events_task,
@@ -356,6 +363,7 @@ impl Wpui {
                 Effect::CopyToClipboard(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
                 Effect::SignedOut => {
                     Store::clear();
+                    self.saver.forget();
                     self.selected = None;
                     self.conversation = None;
                     self.confirm_logout = false;
@@ -423,7 +431,7 @@ impl Wpui {
     }
 
     fn finish_sync(&mut self, cx: &mut Context<Self>) {
-        let effects = self.session.finish_sync();
+        let effects = self.session.finish_sync(storage::now());
         self.run_effects(effects, cx);
     }
 
@@ -449,12 +457,14 @@ impl Wpui {
 
     /// Asks for profile pictures of chats that don't have a fresh one yet.
     fn request_avatars(&mut self) {
-        if let Some(Effect::Wa(command)) = self.session.request_avatars() {
+        if let Some(Effect::Wa(command)) = self.session.request_avatars(storage::now()) {
             self.wa.send(command);
         }
     }
 
-    /// Writes the store to disk at most every couple of seconds, off the UI thread.
+    /// Writes what changed to disk at most every couple of seconds, off the UI
+    /// thread. One write at a time: the next batch is taken only after the
+    /// previous one has landed, so writes can't overtake each other.
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         if self.save_pending {
             return;
@@ -462,19 +472,28 @@ impl Wpui {
         self.save_pending = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let Ok(snapshot) = this.update(cx, |this, _| {
-                this.save_pending = false;
-                this.session.store.clone()
-            }) else {
+            let Ok(batch) = this.update(cx, |this, _| this.saver.batch(&this.session.store)) else {
                 return;
             };
-            cx.background_executor()
-                .spawn(async move {
-                    if let Err(e) = snapshot.persist() {
-                        eprintln!("wpui: failed to save chats.db: {e}");
-                    }
-                })
-                .await;
+            let wrote = batch.is_some();
+            let failed = match batch {
+                Some(batch) => cx
+                    .background_executor()
+                    .spawn(async move { batch.write().inspect_err(|e| eprintln!("wpui: failed to save chats.db: {e}")).is_err() })
+                    .await,
+                None => false,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.save_pending = false;
+                if failed {
+                    // The batch was recorded as saved; rewrite everything next time.
+                    this.saver.forget();
+                }
+                // Changes made while that write ran get their own save.
+                if wrote {
+                    this.schedule_save(cx);
+                }
+            });
         })
         .detach();
     }
@@ -2191,7 +2210,7 @@ impl ChatRow {
             jid: chat.jid.clone(),
             name: chat.display_name().into(),
             preview: preview.into(),
-            time: last.map(|m| text::list_time(m.timestamp)).unwrap_or_default().into(),
+            time: last.map(|m| format::list_time(m.timestamp)).unwrap_or_default().into(),
             unread: chat.unread,
             typing: store.typing_label(chat).map(SharedString::from),
             last_delivery: last.filter(|m| m.from_me).map(|m| m.delivery),
@@ -2413,15 +2432,15 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
     let mut rows = Vec::with_capacity(chat.messages.len() + 16);
     for (i, m) in chat.messages.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| &chat.messages[p]);
-        let new_day = prev.is_none_or(|p| !text::same_day(p.timestamp, m.timestamp));
+        let new_day = prev.is_none_or(|p| !format::same_day(p.timestamp, m.timestamp));
         if new_day {
-            rows.push(MessageRow::Date(text::day_label(m.timestamp).into()));
+            rows.push(MessageRow::Date(format::day_label(m.timestamp).into()));
         }
         let first_in_group =
             new_day || prev.is_none_or(|p| p.from_me != m.from_me || p.sender_jid != m.sender_jid);
         let next = chat.messages.get(i + 1);
         let last_in_group = next.is_none_or(|n| {
-            n.from_me != m.from_me || n.sender_jid != m.sender_jid || !text::same_day(n.timestamp, m.timestamp)
+            n.from_me != m.from_me || n.sender_jid != m.sender_jid || !format::same_day(n.timestamp, m.timestamp)
         });
         let sender = (is_group && !m.from_me && first_in_group)
             .then(|| {
@@ -2478,7 +2497,7 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
         rows.push(MessageRow::Bubble {
             id: m.id.clone(),
             text: m.text.clone().into(),
-            time: text::bubble_time(m.timestamp).into(),
+            time: format::bubble_time(m.timestamp).into(),
             from_me: m.from_me,
             delivery: m.delivery,
             sender,

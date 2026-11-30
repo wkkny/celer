@@ -763,6 +763,48 @@ fn delete_here_incoming_with_media_file_removes_and_wa() {
 }
 
 #[test]
+fn delete_for_everyone_emits_remove_file_for_media_and_thumbnail_before_save() {
+    let mut store = Store::default();
+    ensure_chat(&mut store, CHAT);
+    let file = PathBuf::from("/tmp/wpui-everyone-media.mp4");
+    let thumb = PathBuf::from("/tmp/wpui-everyone-thumb.jpg");
+    let mut m = local_msg("server-media", "clip", true);
+    m.media = Some(Media {
+        kind: MediaKind::Video,
+        mimetype: Some("video/mp4".into()),
+        file_name: Some("clip.mp4".into()),
+        file_length: Some(10),
+        seconds: Some(2),
+        width: None,
+        height: None,
+        caption: None,
+        latitude: None,
+        longitude: None,
+        thumbnail: Some(thumb.clone()),
+        file: Some(file.clone()),
+        source: None,
+        unavailable: false,
+    });
+    store.add_local(&jid(CHAT), m);
+    let mut s = session(store);
+    let _ = s.badge();
+
+    let effects = s.act(
+        Intent::Delete { chat: jid(CHAT), id: mid("server-media"), everyone: true },
+        &ctx(Some(CHAT)),
+    );
+
+    assert!(s.store.message(&jid(CHAT), &mid("server-media")).unwrap().deleted);
+    let file_pos = effects.iter().position(|e| e == &Effect::RemoveFile(file.clone())).expect("RemoveFile(file)");
+    let thumb_pos = effects.iter().position(|e| e == &Effect::RemoveFile(thumb.clone())).expect("RemoveFile(thumb)");
+    let save_pos = effects.iter().position(|e| e == &Effect::Save).expect("Save");
+    assert!(file_pos < save_pos);
+    assert!(thumb_pos < save_pos);
+    assert!(find_wa(&effects, |c| matches!(c, WaCommand::DeleteForEveryone { .. })).is_some());
+    assert!(ends_with_redraw(&effects));
+}
+
+#[test]
 fn toggle_quick_reaction_past_limit_notice() {
     let mut store = Store::default();
     assert_eq!(store.quick_reactions().len(), DEFAULT_QUICK.len());

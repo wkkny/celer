@@ -1,5 +1,6 @@
 //! SQLite persistence for the chat store.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -72,6 +73,274 @@ fn meta_set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Meta, contacts, and aliases — everything `revs.shared` covers on disk.
+struct SharedRows {
+    me: Vec<Jid>,
+    me_name: Option<String>,
+    me_avatar: Option<PathBuf>,
+    quick_reactions: Vec<String>,
+    contacts: HashMap<Jid, Contact>,
+    aliases: HashMap<Jid, Jid>,
+}
+
+impl SharedRows {
+    fn from_store(store: &Store) -> Self {
+        Self {
+            me: store.me.clone(),
+            me_name: store.me_name.clone(),
+            me_avatar: store.me_avatar.clone(),
+            quick_reactions: store.quick_reactions.clone(),
+            contacts: store.contacts.clone(),
+            aliases: store.aliases.clone(),
+        }
+    }
+}
+
+fn write_shared(conn: &Connection, shared: &SharedRows) -> rusqlite::Result<()> {
+    meta_set(
+        conn,
+        "me",
+        &serde_json::to_string(&shared.me).unwrap_or_else(|_| "[]".into()),
+    )?;
+    if let Some(name) = &shared.me_name {
+        meta_set(conn, "me_name", name)?;
+    }
+    if let Some(path) = path_to_text(shared.me_avatar.as_deref()) {
+        meta_set(conn, "me_avatar", &path)?;
+    }
+    meta_set(
+        conn,
+        "quick_reactions",
+        &serde_json::to_string(&shared.quick_reactions).unwrap_or_else(|_| "[]".into()),
+    )?;
+
+    {
+        let mut stmt = conn.prepare("INSERT INTO contacts(jid, saved, push) VALUES(?1, ?2, ?3)")?;
+        for (jid, contact) in &shared.contacts {
+            stmt.execute(params![jid.as_str(), contact.saved, contact.push])?;
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare("INSERT INTO aliases(lid, pn) VALUES(?1, ?2)")?;
+        for (lid, pn) in &shared.aliases {
+            stmt.execute(params![lid.as_str(), pn.as_str()])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn replace_shared(conn: &Connection, shared: &SharedRows) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        DELETE FROM contacts;
+        DELETE FROM aliases;
+        DELETE FROM meta;
+        ",
+    )?;
+    write_shared(conn, shared)
+}
+
+fn insert_chat(conn: &Connection, chat: &Chat) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO chats(jid, name, push_name, unread, avatar, avatar_checked)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            chat.jid.as_str(),
+            chat.name,
+            chat.push_name,
+            chat.unread as i64,
+            path_to_text(chat.avatar.as_deref()),
+            chat.avatar_checked,
+        ],
+    )?;
+    let mut msg_stmt = conn.prepare(
+        "INSERT INTO messages(chat_jid, id, timestamp, payload)
+         VALUES(?1, ?2, ?3, ?4)",
+    )?;
+    for message in &chat.messages {
+        let payload = serde_json::to_string(message).unwrap_or_else(|_| "{}".into());
+        msg_stmt.execute(params![
+            chat.jid.as_str(),
+            message.id.as_str(),
+            message.timestamp,
+            payload,
+        ])?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn delete_chat_rows(conn: &Connection, jid: &Jid) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM messages WHERE chat_jid = ?1", params![jid.as_str()])?;
+    conn.execute("DELETE FROM chats WHERE jid = ?1", params![jid.as_str()])?;
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn rewrite_chat(conn: &Connection, chat: &Chat) -> rusqlite::Result<()> {
+    delete_chat_rows(conn, &chat.jid)?;
+    insert_chat(conn, chat)
+}
+
+/// Per-chat counter only (excludes `shared`, which is tracked separately).
+#[cfg_attr(not(test), allow(dead_code))]
+fn chat_counter(store: &Store, jid: &Jid) -> u64 {
+    store.chat_revision(jid) - store.shared_revision()
+}
+
+fn drop_missing_paths(store: &mut Store) {
+    if store.me_avatar.as_ref().is_some_and(|p| !p.exists()) {
+        store.me_avatar = None;
+    }
+    for chat in store.chats.values_mut() {
+        if chat.avatar.as_ref().is_some_and(|p| !p.exists()) {
+            chat.avatar = None;
+            chat.avatar_checked = 0;
+        }
+        for message in &mut chat.messages {
+            if let Some(media) = &mut message.media
+                && media.file.as_ref().is_some_and(|f| !f.exists())
+            {
+                media.file = None;
+            }
+        }
+    }
+}
+
+/// Remembers what is already on disk, so each save writes only what changed.
+///
+/// Batches must be written in order: the UI awaits each [`SaveBatch::write`]
+/// before calling [`Saver::batch`] again. Overlapping or out-of-order writes
+/// would leave the database inconsistent with the revisions this saver tracks.
+#[cfg_attr(not(test), allow(dead_code))] // UI save loop wires this up.
+pub struct Saver {
+    path: PathBuf,
+    /// When true, the next batch rewrites everything (e.g. after the db file was cleared).
+    full_next: bool,
+    last_any: u64,
+    last_shared: u64,
+    /// Per-chat counters as of the last batch, keyed by the chat's store JID.
+    last_chats: HashMap<Jid, u64>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Saver {
+    /// `store` is what was just loaded from (or saved to) disk.
+    pub fn new(store: &Store) -> Self {
+        Self::new_at(store, db_path())
+    }
+
+    /// Like [`Saver::new`], but writes to `path` (tests use a temp file).
+    pub fn new_at(store: &Store, path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            full_next: false,
+            last_any: store.revision(),
+            last_shared: store.shared_revision(),
+            last_chats: store
+                .chats
+                .keys()
+                .map(|jid| (jid.clone(), chat_counter(store, jid)))
+                .collect(),
+        }
+    }
+
+    /// After the db file is deleted (`Store::clear`), the next batch must recreate
+    /// everything from scratch.
+    pub fn forget(&mut self) {
+        self.full_next = true;
+        self.last_chats.clear();
+    }
+
+    /// Cheap, on the UI thread: clones only what changed since the last batch
+    /// and records the revisions it captured. None when nothing changed.
+    ///
+    /// The returned batch must be written (and awaited) before the next call.
+    pub fn batch(&mut self, store: &Store) -> Option<SaveBatch> {
+        if !self.full_next && store.revision() == self.last_any {
+            return None;
+        }
+
+        let shared_changed = self.full_next || store.shared_revision() != self.last_shared;
+        let rewrite_all_chats = self.full_next || shared_changed;
+
+        let mut deleted = Vec::new();
+        for jid in self.last_chats.keys() {
+            if !store.chats.contains_key(jid) {
+                deleted.push(jid.clone());
+            }
+        }
+
+        let mut chats = Vec::new();
+        for (jid, chat) in &store.chats {
+            let counter = chat_counter(store, jid);
+            let changed = rewrite_all_chats || self.last_chats.get(jid) != Some(&counter);
+            if changed {
+                chats.push(chat.clone());
+            }
+        }
+
+        if !shared_changed && chats.is_empty() && deleted.is_empty() {
+            self.last_any = store.revision();
+            self.full_next = false;
+            return None;
+        }
+
+        let shared = shared_changed.then(|| SharedRows::from_store(store));
+
+        self.last_any = store.revision();
+        self.last_shared = store.shared_revision();
+        self.last_chats = store
+            .chats
+            .keys()
+            .map(|jid| (jid.clone(), chat_counter(store, jid)))
+            .collect();
+        self.full_next = false;
+
+        Some(SaveBatch {
+            path: self.path.clone(),
+            shared,
+            chats,
+            deleted,
+        })
+    }
+}
+
+/// What one save writes; sent to a background thread.
+///
+/// Write batches in the order they were produced — the UI awaits each write
+/// before requesting the next batch.
+#[cfg_attr(not(test), allow(dead_code))] // UI save loop wires this up.
+pub struct SaveBatch {
+    path: PathBuf,
+    shared: Option<SharedRows>,
+    chats: Vec<Chat>,
+    deleted: Vec<Jid>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SaveBatch {
+    pub fn write(self) -> rusqlite::Result<()> {
+        let mut conn = open_db_at(&self.path)?;
+        let tx = conn.transaction()?;
+
+        if let Some(shared) = &self.shared {
+            replace_shared(&tx, shared)?;
+        }
+        for jid in &self.deleted {
+            delete_chat_rows(&tx, jid)?;
+        }
+        for chat in &self.chats {
+            rewrite_chat(&tx, chat)?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 impl Store {
     pub fn load() -> Self {
         let mut store = if db_path().exists() {
@@ -101,6 +370,7 @@ impl Store {
                 contact.push = chat.push_name.clone().filter(|n| is_real_name(n));
             }
         }
+        drop_missing_paths(&mut store);
         store
     }
 
@@ -189,6 +459,7 @@ impl Store {
             }
         }
 
+        drop_missing_paths(&mut store);
         Ok(store)
     }
 
@@ -212,63 +483,9 @@ impl Store {
             ",
         )?;
 
-        meta_set(&tx, "me", &serde_json::to_string(&self.me).unwrap_or_else(|_| "[]".into()))?;
-        if let Some(name) = &self.me_name {
-            meta_set(&tx, "me_name", name)?;
-        }
-        if let Some(path) = path_to_text(self.me_avatar.as_deref()) {
-            meta_set(&tx, "me_avatar", &path)?;
-        }
-        meta_set(
-            &tx,
-            "quick_reactions",
-            &serde_json::to_string(&self.quick_reactions).unwrap_or_else(|_| "[]".into()),
-        )?;
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO contacts(jid, saved, push) VALUES(?1, ?2, ?3)",
-            )?;
-            for (jid, contact) in &self.contacts {
-                stmt.execute(params![jid.as_str(), contact.saved, contact.push])?;
-            }
-        }
-
-        {
-            let mut stmt = tx.prepare("INSERT INTO aliases(lid, pn) VALUES(?1, ?2)")?;
-            for (lid, pn) in &self.aliases {
-                stmt.execute(params![lid.as_str(), pn.as_str()])?;
-            }
-        }
-
-        {
-            let mut chat_stmt = tx.prepare(
-                "INSERT INTO chats(jid, name, push_name, unread, avatar, avatar_checked)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            let mut msg_stmt = tx.prepare(
-                "INSERT INTO messages(chat_jid, id, timestamp, payload)
-                 VALUES(?1, ?2, ?3, ?4)",
-            )?;
-            for chat in self.chats.values() {
-                chat_stmt.execute(params![
-                    chat.jid.as_str(),
-                    chat.name,
-                    chat.push_name,
-                    chat.unread as i64,
-                    path_to_text(chat.avatar.as_deref()),
-                    chat.avatar_checked,
-                ])?;
-                for message in &chat.messages {
-                    let payload = serde_json::to_string(message).unwrap_or_else(|_| "{}".into());
-                    msg_stmt.execute(params![
-                        chat.jid.as_str(),
-                        message.id.as_str(),
-                        message.timestamp,
-                        payload,
-                    ])?;
-                }
-            }
+        write_shared(&tx, &SharedRows::from_store(self))?;
+        for chat in self.chats.values() {
+            insert_chat(&tx, chat)?;
         }
 
         tx.commit()?;
@@ -279,7 +496,10 @@ impl Store {
         for suffix in ["", "-wal", "-shm"] {
             let mut path = db_path();
             if !suffix.is_empty() {
-                let name = format!("{}{suffix}", path.file_name().and_then(|n| n.to_str()).unwrap_or("chats.db"));
+                let name = format!(
+                    "{}{suffix}",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("chats.db")
+                );
                 path.set_file_name(name);
             }
             let _ = std::fs::remove_file(path);
@@ -287,9 +507,7 @@ impl Store {
         let _ = std::fs::remove_file(json_legacy_path());
         let _ = std::fs::remove_file(json_legacy_path().with_extension("json.bak"));
     }
-
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -351,14 +569,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sqlite_round_trip_preserves_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chats.db");
+    fn assert_store_eq(loaded: &Store, store: &Store) {
+        assert_eq!(loaded.me, store.me);
+        assert_eq!(loaded.me_name, store.me_name);
+        assert_eq!(loaded.me_avatar, store.me_avatar);
+        assert_eq!(loaded.quick_reactions, store.quick_reactions);
+        assert_eq!(loaded.aliases, store.aliases);
+        assert_eq!(
+            serde_json::to_value(&loaded.contacts).unwrap(),
+            serde_json::to_value(&store.contacts).unwrap()
+        );
+        assert_eq!(loaded.chats.len(), store.chats.len());
+        for (id, chat) in &store.chats {
+            let got = loaded.get(id).unwrap();
+            assert_eq!(got.name, chat.name);
+            assert_eq!(got.push_name, chat.push_name);
+            assert_eq!(got.unread, chat.unread);
+            assert_eq!(got.avatar, chat.avatar);
+            assert_eq!(got.avatar_checked, chat.avatar_checked);
+            assert_eq!(got.messages.len(), chat.messages.len());
+            for (a, b) in got.messages.iter().zip(chat.messages.iter()) {
+                assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap());
+            }
+        }
+    }
 
+    fn sample_store(avatar: Option<PathBuf>) -> Store {
         let mut store = Store::default();
         store.set_me(vec![jid("15550000000@s.whatsapp.net"), jid("me@lid")]);
-        store.set_profile("Me Name".into(), Some(PathBuf::from("/tmp/fake-avatar.jpg")));
+        store.set_profile("Me Name".into(), avatar);
         store.add_aliases(vec![(jid("friend@lid"), jid("15551112222@s.whatsapp.net"))]);
         store.set_names(
             NameKind::Saved,
@@ -398,30 +637,27 @@ mod tests {
         store.add_local(&group, msg("g1", "hi group", 150, false));
         store.get_mut(&group).unwrap().name = Some("Crew".into());
         store.get_mut(&group).unwrap().unread = 4;
+        store
+    }
+
+    fn existing_avatar(dir: &Path) -> PathBuf {
+        let avatar = dir.join("me-avatar.jpg");
+        std::fs::write(&avatar, b"avatar").unwrap();
+        avatar
+    }
+
+    #[test]
+    fn sqlite_round_trip_preserves_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+
+        let store = sample_store(Some(existing_avatar(dir.path())));
+        let chat_id = jid("15551112222@s.whatsapp.net");
 
         store.persist_to(&path).unwrap();
         let loaded = Store::load_from(&path).unwrap();
 
-        assert_eq!(loaded.me, store.me);
-        assert_eq!(loaded.me_name, store.me_name);
-        assert_eq!(loaded.me_avatar, store.me_avatar);
-        assert_eq!(loaded.quick_reactions, store.quick_reactions);
-        assert_eq!(loaded.aliases, store.aliases);
-        assert_eq!(
-            serde_json::to_value(&loaded.contacts).unwrap(),
-            serde_json::to_value(&store.contacts).unwrap()
-        );
-        assert_eq!(loaded.chats.len(), store.chats.len());
-        for (id, chat) in &store.chats {
-            let got = loaded.get(id).unwrap();
-            assert_eq!(got.name, chat.name);
-            assert_eq!(got.push_name, chat.push_name);
-            assert_eq!(got.unread, chat.unread);
-            assert_eq!(got.messages.len(), chat.messages.len());
-            for (a, b) in got.messages.iter().zip(chat.messages.iter()) {
-                assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap());
-            }
-        }
+        assert_store_eq(&loaded, &store);
         // Ephemeral typing must not persist.
         assert!(loaded.get(&chat_id).unwrap().typing.is_empty());
         // Revision counters are #[serde(skip)] and start fresh after load.
@@ -429,5 +665,222 @@ mod tests {
         assert_eq!(loaded.shared_revision(), 0);
         assert_eq!(loaded.avatar_revision(), 0);
         assert_eq!(loaded.chat_revision(&chat_id), 0);
+    }
+
+    #[test]
+    fn batch_none_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let store = sample_store(None);
+        store.persist_to(&path).unwrap();
+        let mut saver = Saver::new_at(&store, path);
+        assert!(saver.batch(&store).is_none());
+        // Production path constructor (default db location).
+        let _ = Saver::new(&store);
+    }
+
+    #[test]
+    fn batch_rewrites_only_changed_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+
+        let mut store = Store::default();
+        let a = jid("111@s.whatsapp.net");
+        let b = jid("222@s.whatsapp.net");
+        store.add_local(&a, msg("a1", "A", 1, false));
+        store.add_local(&b, msg("b1", "B", 1, false));
+        store.get_mut(&a).unwrap().name = Some("Alpha".into());
+        store.get_mut(&b).unwrap().name = Some("Beta".into());
+
+        store.persist_to(&path).unwrap();
+        let mut saver = Saver::new_at(&store, path.clone());
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE chats SET name = 'TAMPERED' WHERE jid = ?1",
+                params![a.as_str()],
+            )
+            .unwrap();
+        }
+
+        store.add_local(&b, msg("b2", "B2", 2, true));
+        let batch = saver.batch(&store).expect("changed chat yields a batch");
+        assert_eq!(batch.chats.len(), 1);
+        assert_eq!(batch.chats[0].jid, b);
+        assert!(batch.shared.is_none());
+        assert!(batch.deleted.is_empty());
+        batch.write().unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM chats WHERE jid = ?1", params![a.as_str()], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "TAMPERED");
+
+        let loaded = Store::load_from(&path).unwrap();
+        assert_eq!(loaded.get(&b).unwrap().messages.len(), 2);
+        assert_eq!(loaded.get(&a).unwrap().name.as_deref(), Some("TAMPERED"));
+    }
+
+    #[test]
+    fn batch_deletes_removed_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+
+        let mut store = Store::default();
+        let a = jid("111@s.whatsapp.net");
+        let b = jid("222@s.whatsapp.net");
+        store.add_local(&a, msg("a1", "A", 1, false));
+        store.add_local(&b, msg("b1", "B", 1, false));
+        store.persist_to(&path).unwrap();
+        let mut saver = Saver::new_at(&store, path.clone());
+
+        store.clear_chat(&a, true);
+        let batch = saver.batch(&store).expect("delete yields a batch");
+        assert_eq!(batch.deleted, vec![a.clone()]);
+        batch.write().unwrap();
+
+        let loaded = Store::load_from(&path).unwrap();
+        assert!(loaded.get(&a).is_none());
+        assert!(loaded.get(&b).is_some());
+
+        let conn = Connection::open(&path).unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chats WHERE jid = ?1",
+                params![a.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+        let msgs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1",
+                params![a.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(msgs, 0);
+    }
+
+    #[test]
+    fn batch_shared_change_rewrites_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+
+        let mut store = Store::default();
+        let chat_id = jid("15551112222@s.whatsapp.net");
+        store.add_local(&chat_id, msg("m1", "hi", 1, false));
+        store.set_names(NameKind::Saved, vec![(chat_id.clone(), "Old".into())]);
+        store.persist_to(&path).unwrap();
+        let mut saver = Saver::new_at(&store, path.clone());
+
+        // Tamper contact + chat name so we can see a shared rewrite land.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE contacts SET saved = 'TAMPERED' WHERE jid = ?1",
+                params![chat_id.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE chats SET name = 'TAMPERED' WHERE jid = ?1",
+                params![chat_id.as_str()],
+            )
+            .unwrap();
+        }
+
+        store.set_names(NameKind::Saved, vec![(chat_id.clone(), "New Friend".into())]);
+        let batch = saver.batch(&store).expect("shared change yields a batch");
+        assert!(batch.shared.is_some());
+        assert!(batch.chats.iter().any(|c| c.jid == chat_id));
+        batch.write().unwrap();
+
+        let loaded = Store::load_from(&path).unwrap();
+        assert_eq!(
+            loaded.contacts.get(&chat_id).and_then(|c| c.saved.as_deref()),
+            Some("New Friend")
+        );
+        assert_eq!(loaded.get(&chat_id).unwrap().name.as_deref(), Some("New Friend"));
+    }
+
+    #[test]
+    fn saver_round_trip_matches_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+
+        let mut store = sample_store(Some(existing_avatar(dir.path())));
+        let mut saver = Saver::new_at(&store, path.clone());
+        saver.forget();
+        saver.batch(&store).expect("full write").write().unwrap();
+
+        store.add_local(&jid("15551112222@s.whatsapp.net"), msg("m4", "more", 400, true));
+        saver.batch(&store).expect("delta").write().unwrap();
+
+        let loaded = Store::load_from(&path).unwrap();
+        assert_store_eq(&loaded, &store);
+    }
+
+    #[test]
+    fn forget_forces_full_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+
+        let store = sample_store(Some(existing_avatar(dir.path())));
+        store.persist_to(&path).unwrap();
+        let mut saver = Saver::new_at(&store, path.clone());
+        assert!(saver.batch(&store).is_none());
+
+        saver.forget();
+        let batch = saver.batch(&store).expect("forget forces a batch");
+        assert!(batch.shared.is_some());
+        assert_eq!(batch.chats.len(), store.chats.len());
+        batch.write().unwrap();
+
+        let loaded = Store::load_from(&path).unwrap();
+        assert_store_eq(&loaded, &store);
+    }
+
+    #[test]
+    fn load_drops_missing_avatar_and_media_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chats.db");
+        let missing_avatar = dir.path().join("no-avatar.jpg");
+        let missing_media = dir.path().join("no-media.jpg");
+        let missing_me = dir.path().join("no-me.jpg");
+        let present_media = dir.path().join("yes-media.jpg");
+        std::fs::write(&present_media, b"ok").unwrap();
+
+        let mut store = Store::default();
+        store.set_profile("Me".into(), Some(missing_me.clone()));
+        let chat_id = jid("15551112222@s.whatsapp.net");
+        let mut m = msg("m1", "pic", 100, false);
+        let mut med = media(MediaKind::Image);
+        med.file = Some(missing_media.clone());
+        m.media = Some(med);
+        store.add_local(&chat_id, m);
+        let mut m2 = msg("m2", "ok", 200, false);
+        let mut med2 = media(MediaKind::Image);
+        med2.file = Some(present_media.clone());
+        m2.media = Some(med2);
+        store.add_local(&chat_id, m2);
+        store.get_mut(&chat_id).unwrap().avatar = Some(missing_avatar.clone());
+        store.get_mut(&chat_id).unwrap().avatar_checked = 12345;
+
+        store.persist_to(&path).unwrap();
+        let loaded = Store::load_from(&path).unwrap();
+
+        assert!(loaded.me_avatar.is_none());
+        let chat = loaded.get(&chat_id).unwrap();
+        assert!(chat.avatar.is_none());
+        assert_eq!(chat.avatar_checked, 0);
+        assert!(chat.messages[0].media.as_ref().unwrap().file.is_none());
+        assert_eq!(
+            chat.messages[1].media.as_ref().unwrap().file.as_deref(),
+            Some(present_media.as_path())
+        );
     }
 }

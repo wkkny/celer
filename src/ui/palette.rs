@@ -392,7 +392,7 @@ impl Wpui {
                 RowData {
                     title: chat.map(|c| c.display_name()).unwrap_or_default().into(),
                     subtitle: last.map(|m| first_line(&m.text).into()),
-                    trailing: Some(if jid.is_group() { "Group".into() } else { last.map(|m| text::list_time(m.timestamp)).unwrap_or_default().into() }),
+                    trailing: Some(if jid.is_group() { "Group".into() } else { last.map(|m| format::list_time(m.timestamp)).unwrap_or_default().into() }),
                     initials: chat.map(|c| c.initials()).unwrap_or_default().into(),
                     color: chat.map(chat_color).unwrap_or(theme::accent()),
                     avatar: chat.and_then(|c| c.avatar.clone()),
@@ -426,7 +426,7 @@ impl Wpui {
                         None => chat_name,
                     }
                     .into()),
-                    trailing: Some(text::list_time(*timestamp).into()),
+                    trailing: Some(format::list_time(*timestamp).into()),
                     initials: c.map(|c| c.initials()).unwrap_or_default().into(),
                     color: c.map(chat_color).unwrap_or(theme::accent()),
                     avatar: c.and_then(|c| c.avatar.clone()),
