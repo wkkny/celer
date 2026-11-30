@@ -402,10 +402,14 @@ impl Celer {
                         match jid {
                             Some(jid) => {
                                 self.notice = None;
+                                // Not from inside this update: the view is busy. Run
+                                // once it's done, with the window.
                                 if let Some(window) = cx.active_window() {
                                     let view = cx.entity();
-                                    let _ = window.update(cx, |_, window, cx| {
-                                        view.update(cx, |this, cx| this.start_chat(jid, window, cx))
+                                    cx.defer(move |cx| {
+                                        let _ = window.update(cx, |_, window, cx| {
+                                            view.update(cx, |this, cx| this.start_chat(jid, window, cx))
+                                        });
                                     });
                                 }
                             }
@@ -583,7 +587,7 @@ impl Celer {
     }
 
     /// Click on a media message: open it, or fetch it and then open it.
-    fn activate_media(&mut self, chat: &Jid, id: &MessageId, cx: &mut Context<Self>) {
+    fn activate_media(&mut self, chat: &Jid, id: &MessageId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(media) = self
             .session.store
             .get(chat)
@@ -599,12 +603,9 @@ impl Celer {
             return;
         }
         if self.is_viewable(chat, id) {
-            if let Some(window) = cx.active_window() {
-                let (view, chat, id) = (cx.entity(), chat.clone(), id.clone());
-                let _ = window.update(cx, |_, window, cx| {
-                    view.update(cx, |this, cx| this.open_viewer(&chat, &id, window, cx))
-                });
-            }
+            // Use the click's own window: re-entering it with `window.update`
+            // from inside this click fails (silently, before this fix).
+            self.open_viewer(chat, id, window, cx);
             return;
         }
         // Documents and audio open in their own apps.
@@ -2439,8 +2440,8 @@ fn message_row_inner(
             let fg = if from_me { rgb(0xffffff) } else { theme::text_primary() };
             let activate = {
                 let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
-                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                    let _ = view.update(cx, |this, cx| this.activate_media(&chat, &id, cx));
+                move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| this.activate_media(&chat, &id, window, cx));
                 }
             };
             // Runs hug: the corners facing a neighbour from the same sender
