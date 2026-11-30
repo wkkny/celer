@@ -1026,7 +1026,7 @@ impl Celer {
             .when_some(status, |el, (text, color)| {
                 el.child(
                     div()
-                        .mx_3()
+                        .mx_4()
                         .mb_2()
                         .px_3()
                         .py_1()
@@ -1038,7 +1038,7 @@ impl Celer {
                 )
             })
             .child(
-                div().px_3().pb_2().child(
+                div().px_4().pb_3().child(
                     div()
                         .flex()
                         .items_center()
@@ -1056,8 +1056,8 @@ impl Celer {
                 div()
                     .flex()
                     .gap_2()
-                    .px_3()
-                    .pb_2()
+                    .px_4()
+                    .pb_3()
                     .child(self.filter_chip("All", Filter::All, cx))
                     .child(self.filter_chip("Unread", Filter::Unread, cx))
                     .child(self.filter_chip("Groups", Filter::Groups, cx)),
@@ -1124,14 +1124,32 @@ impl Celer {
                 theme::text_secondary()
             }))
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx)));
+        let logout = div()
+            .id("logout")
+            .when(confirming, |el| {
+                el.tooltip(tip_detail("Click again to log out", "Celer will stop receiving your messages."))
+            })
+            .when(!confirming, |el| {
+                el.tooltip(tip_detail("Log out", "Unlinks Celer from your WhatsApp. You can link again any time."))
+            })
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(34.))
+            .rounded_full()
+            .cursor_pointer()
+            .when(confirming, |el| el.bg(theme::danger_soft()))
+            .when(!confirming, |el| el.hover(|s| s.bg(theme::divider())))
+            .child(icon(Icon::LogOut, px(17.)).text_color(if confirming { theme::danger() } else { theme::text_secondary() }))
+            .on_click(cx.listener(|this, _, _, cx| this.logout(cx)));
         // A grey card inset from the edges, lifted by a soft upward shadow,
         // so it reads as its own area rather than one more chat row.
         let card = div()
             .flex()
             .items_center()
             .gap_3()
-            .h(px(60.))
-            .px_3()
+            .p_3()
             .rounded_xl()
             .bg(theme::panel_header_bg())
             .border_1()
@@ -1145,31 +1163,10 @@ impl Celer {
                     .min_w_0()
                     .child(div().truncate().text_sm().font_weight(FontWeight::MEDIUM).child("You")),
             )
-            .child(gear)
-            .child(
-                div()
-                    .id("logout")
-                    .when(confirming, |el| {
-                        el.tooltip(tip_detail("Click again to log out", "Celer will stop receiving your messages."))
-                    })
-                    .when(!confirming, |el| {
-                        el.tooltip(tip_detail("Log out", "Unlinks Celer from your WhatsApp. You can link again any time."))
-                    })
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(34.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(confirming, |el| el.bg(theme::danger_soft()))
-                    .when(!confirming, |el| el.hover(|s| s.bg(theme::divider())))
-                    .child(icon(Icon::LogOut, px(17.)).text_color(if confirming { theme::danger() } else { theme::text_secondary() }))
-                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
-            );
+            .child(div().flex().flex_none().items_center().gap_2().child(gear).child(logout));
         div()
             .flex_none()
-            .p_2()
+            .p_3()
             .bg(theme::sidebar_bg())
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.06),
@@ -1234,6 +1231,8 @@ impl Celer {
                     message_row(&rows[ix], &chat_jid, &view, open.as_ref(), &quick, &players, window)
                 })
                     .size_full()
+                    .pt(px(12.))
+                    .pb(px(8.))
                     .into_any_element()
             }
             None => div().into_any_element(),
@@ -1251,9 +1250,9 @@ impl Celer {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(px(12.))
                     .h(px(64.))
-                    .px_4()
+                    .px(px(16.))
                     .flex_none()
                     .bg(theme::panel_header_bg())
                     .border_b_1()
@@ -1269,6 +1268,7 @@ impl Celer {
                         div()
                             .flex()
                             .flex_col()
+                            .gap(px(4.))
                             .flex_1()
                             .min_w_0()
                             .child(
@@ -1287,18 +1287,24 @@ impl Celer {
                     )
                     .child(
                         div()
-                            .id("links-button")
-                            .tooltip(tip("Links shared in this chat"))
-                            .p(px(7.))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .when(self.links_panel_open(), |el| el.bg(theme::divider()))
-                            .hover(|s| s.bg(theme::divider()))
-                            .child(icon(Icon::Link, px(18.)).text_color(theme::text_secondary()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_links_panel(cx);
-                            })),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("links-button")
+                                    .tooltip(tip("Links shared in this chat"))
+                                    .p(px(8.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .when(self.links_panel_open(), |el| el.bg(theme::divider()))
+                                    .hover(|s| s.bg(theme::divider()))
+                                    .child(icon(Icon::Link, px(18.)).text_color(theme::text_secondary()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_links_panel(cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -1407,10 +1413,10 @@ impl Celer {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(4.))
                     .h(px(48.))
-                    .pl(px(14.))
-                    .pr(px(6.))
+                    .pl(px(16.))
+                    .pr(px(8.))
                     .child(div().flex().items_center().flex_1().min_w_0().child(area(&self.composer)))
                     .child(
                         field_button("composer-emoji", Icon::Smile, self.composer_state.emoji_open)
@@ -1430,8 +1436,8 @@ impl Celer {
             .items_end()
             .flex_none()
             .px(px(16.))
-            .pt(px(4.))
-            .pb(px(14.))
+            .pt(px(8.))
+            .pb(px(16.))
             .child(card)
     }
 
@@ -1642,9 +1648,9 @@ impl Celer {
         Some(
             div()
                 .absolute()
-                // Typing: 16px composer outer padding + 6px card right padding + 36px attach button,
-                // and 4px above drop-zone's bottom (+ 4px composer top padding = 8px above the card).
-                .when(typing, |el| el.right(px(58.)).bottom(px(4.)))
+                // Typing: 16px composer outer padding + 8px card right padding + 36px attach button,
+                // and 4px above drop-zone's bottom (+ 8px composer top padding = 12px above the card).
+                .when(typing, |el| el.right(px(60.)).bottom(px(4.)))
                 .when(!typing, |el| el.right_4().bottom_4())
                 .w(px(340.))
                 .flex()
@@ -1953,7 +1959,7 @@ fn open_path(path: impl AsRef<std::ffi::OsStr>) {
 }
 
 fn date_chip(label: &str) -> impl IntoElement {
-    div().flex().justify_center().py_2().child(
+    div().flex().justify_center().py(px(16.)).child(
         div()
             .px_3()
             .py_1()
@@ -2439,7 +2445,7 @@ fn message_row(
             .child(
                 div()
                     .absolute()
-                    .top(px(9.))
+                    .top(px(16.))
                     .left(px(64. - 8. - SENDER_AVATAR))
                     .child(avatar_from(
                         sender.initials.clone(),
@@ -2507,22 +2513,21 @@ fn message_row_inner(
                 let label = if from_me { "You deleted this message" } else { "This message was deleted" };
                 return div()
                     .px(px(64.))
-                    .py(px(1.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .when(from_me, |el| el.items_end())
-                            .when(first, |el| el.pt(px(8.)))
+                            .pt(if first { px(16.) } else { px(4.) })
                             .when_some(sender.clone().filter(|_| !from_me), |el, s| {
-                                el.child(sender_label(s).px(px(6.)).pb(px(3.)))
+                                el.child(sender_label(s).px(px(6.)).pb(px(4.)))
                             })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .px(px(13.))
+                                    .px(px(12.))
                                     .py(px(8.))
                                     .rounded(px(18.))
                                     .border_1()
@@ -2658,7 +2663,7 @@ fn message_row_inner(
                 Some(m) => shape(div())
                     .flex()
                     .flex_col()
-                    .p(px(6.))
+                    .p(px(8.))
                     .bg(bubble_bg(from_me))
                     .children(quote_el)
                     .child(
@@ -2702,10 +2707,10 @@ fn message_row_inner(
                 None => shape(div())
                     .flex()
                     .flex_col()
-                    .px(px(13.))
+                    .px(px(12.))
                     .py(px(8.))
                     .bg(bubble_bg(from_me))
-                    .children(quote_el.map(|q| q.mx(px(-6.)).mt(px(-3.))))
+                    .children(quote_el.map(|q| q.mx(px(-4.)).mt(px(-4.))))
                     .when_some(preview.as_ref(), |el, p| el.child(preview_card(id, p, from_me)))
                     // Short text and the time share a line; long text pushes
                     // the time onto its own line, still at the right.
@@ -2866,7 +2871,7 @@ fn message_row_inner(
                 div()
                     .flex()
                     .gap_1()
-                    .mt(px(-4.))
+                    .mt(px(4.))
                     .px_2()
                     .when(from_me, |el| el.justify_end())
                     .children(reactions.iter().map(|chip| {
@@ -2909,32 +2914,33 @@ fn message_row_inner(
                 .flex()
                 .flex_col()
                 .when(from_me, |el| el.items_end())
-                .when(first, |el| el.pt(px(8.)))
-                .when_some(sender.clone(), |el, sender| el.child(sender_label(sender).px(px(6.)).pb(px(3.))))
+                .pt(if first { px(16.) } else { px(4.) })
+                .when_some(sender.clone(), |el, sender| el.child(sender_label(sender).px(px(6.)).pb(px(4.))))
                 .child(line)
                 .children(chips)
                 .into_any_element()
         }
     };
     // Rows carry their own spacing: list items can't share a flex gap.
-    div().px(px(64.)).py(px(1.)).child(content).into_any_element()
+    div().px(px(64.)).child(content).into_any_element()
 }
 
 /// "typing…" (or "Ana typing…" in groups) as an incoming bubble under the
 /// last message, lined up with the message rows.
 fn typing_bubble(label: String) -> AnyElement {
     // A flex row, so the bubble hugs its text instead of stretching.
+    // Same top spacing as a message from a new sender (16px).
     div()
         .flex()
         .flex_none()
         .px(px(64.))
-        .pt(px(4.))
-        .pb(px(6.))
+        .pt(px(16.))
+        .pb(px(8.))
         .child(
             div()
                 .min_w_0()
                 .max_w(relative(0.65))
-                .px(px(13.))
+                .px(px(12.))
                 .py(px(8.))
                 .rounded(px(18.))
                 .bg(bubble_bg(false))
@@ -3384,8 +3390,8 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Celer>) -> AnyElemen
         .w_full()
         .items_center()
         .gap_3()
-        .px_3()
-        .h(px(72.))
+        .px_4()
+        .h(px(76.))
         .cursor_pointer()
         .when(selected, |el| el.bg(theme::row_selected()))
         .when(!selected, |el| el.hover(|s| s.bg(theme::row_hover())))
@@ -3393,7 +3399,7 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Celer>) -> AnyElemen
             let jid = jid.clone();
             let _ = view.update(cx, |this, cx| this.open_chat(jid, window, cx));
         })
-        .child(avatar_from(row.initials.clone(), row.color, row.avatar.clone(), 48.))
+        .child(avatar_from(row.initials.clone(), row.color, row.avatar.clone(), 52.))
         .child(
             div()
                 .flex()
@@ -3402,7 +3408,7 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Celer>) -> AnyElemen
                 .min_w_0()
                 .h_full()
                 .justify_center()
-                .gap(px(2.))
+                .gap_1()
                 .border_b_1()
                 .border_color(theme::divider())
                 .child(
@@ -3441,7 +3447,7 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Celer>) -> AnyElemen
                                     .justify_center()
                                     .min_w(px(20.))
                                     .h(px(20.))
-                                    .px(px(6.))
+                                    .px_1()
                                     .rounded_full()
                                     .bg(theme::accent())
                                     .text_xs()

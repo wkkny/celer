@@ -242,8 +242,8 @@ impl Celer {
 
         // Height follows result count (capped), so an empty / short list
         // doesn't leave a tall empty slab under the rows.
-        const ROW_H: f32 = 58.;
-        const MAX_ROWS: usize = 8;
+        const ROW_H: f32 = 80.;
+        const MAX_ROWS: usize = 6;
         let visible = count.clamp(1, MAX_ROWS);
         let results_h = px((visible as f32) * ROW_H + 8.);
         let list_el: AnyElement = if count == 0 {
@@ -271,17 +271,27 @@ impl Celer {
                             .w_full()
                             .h(px(ROW_H))
                             .justify_end()
-                            .px_2()
                             .when_some(*heading, |el, h| {
-                                el.child(div().px_2().pb(px(2.)).text_xs().text_color(theme::text_secondary()).child(h))
+                                el.child(
+                                    div()
+                                        .pl_4()
+                                        .pr_4()
+                                        .pt_3()
+                                        .pb_1()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(h),
+                                )
                             })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_3()
-                                    .h(px(heading.map_or(54., |_| 38.)))
-                                    .px_2()
+                                    .mx_2()
+                                    .px_3()
+                                    .when(heading.is_none(), |el| el.mt_2())
+                                    .flex_1()
                                     .rounded_md()
                                     .cursor_pointer()
                                     .when(ix == selected, |el| el.bg(theme::accent_soft()))
@@ -293,6 +303,7 @@ impl Celer {
                                             .flex_col()
                                             .flex_1()
                                             .min_w_0()
+                                            .gap_1()
                                             .child(div().truncate().text_sm().child(d.title.clone()))
                                             .when_some(d.subtitle.clone(), |el, s| {
                                                 el.child(div().truncate().text_xs().text_color(theme::text_secondary()).child(s))
@@ -394,7 +405,7 @@ impl Celer {
                                 .flex()
                                 .gap_4()
                                 .px_4()
-                                .py_2()
+                                .py_3()
                                 .border_t_1()
                                 .border_color(theme::divider())
                                 .text_xs()
