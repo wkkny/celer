@@ -206,3 +206,54 @@ impl Settings {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::MediaKind;
+
+    #[test]
+    fn deserialize_empty_object_uses_defaults() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.theme_id, theme::DEFAULT_LIGHT_ID);
+        assert!(s.follow_system);
+        assert_eq!(s.text_size, TextSize::Default);
+        assert_eq!(s.wallpaper, 0);
+        assert!(s.wallpaper_image.is_none());
+        assert!(s.auto_photos);
+        assert!(s.auto_stickers);
+        assert!(s.auto_gifs);
+        assert!(s.notifications);
+        assert!(s.notification_sound);
+        assert!(s.notification_preview);
+        assert_eq!(Settings::default(), s);
+    }
+
+    #[test]
+    fn text_size_rem_and_auto_download() {
+        assert_eq!(TextSize::Small.rem(), 14.);
+        assert_eq!(TextSize::Default.rem(), 16.);
+        assert_eq!(TextSize::Large.rem(), 17.5);
+
+        let mut s = Settings::default();
+        assert!(s.auto_download(MediaKind::Image));
+        assert!(s.auto_download(MediaKind::Sticker));
+        assert!(s.auto_download(MediaKind::Gif));
+        assert!(!s.auto_download(MediaKind::Video));
+        s.auto_photos = false;
+        assert!(!s.auto_download(MediaKind::Image));
+    }
+
+    #[test]
+    fn migrate_legacy_system_and_dark_accents() {
+        let mut s: Settings = serde_json::from_str(r#"{"theme":"System"}"#).unwrap();
+        assert!(s.migrate_legacy());
+        assert!(s.follow_system);
+        assert_eq!(s.theme_id, theme::DEFAULT_LIGHT_ID);
+
+        let mut s: Settings = serde_json::from_str(r#"{"theme":"Dark","accent":1}"#).unwrap();
+        assert!(s.migrate_legacy());
+        assert!(!s.follow_system);
+        assert_eq!(s.theme_id, "midnight");
+    }
+}

@@ -1647,3 +1647,236 @@ async fn convert_history(
     debug_names("conversation", &conv_names);
     (chats, push_names)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_ok(message: &wa::Message) -> (String, Option<Media>) {
+        // No thumbnails: extract must not touch the real media dir.
+        extract(message, "test-chat@s.whatsapp.net", "mid").expect("extract")
+    }
+
+    #[test]
+    fn extract_plain_and_extended_text() {
+        let plain = wa::Message::text("hello");
+        assert_eq!(extract_ok(&plain).0, "hello");
+        assert!(extract_ok(&plain).1.is_none());
+
+        let ext = wa::Message {
+            extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+                text: Some("extended".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_ok(&ext).0, "extended");
+    }
+
+    #[test]
+    fn extract_image_video_gif() {
+        let img = wa::Message {
+            image_message: MessageField::some(wa::message::ImageMessage {
+                mimetype: Some("image/jpeg".into()),
+                caption: Some("shot".into()),
+                width: Some(100),
+                height: Some(80),
+                file_length: Some(9),
+                direct_path: Some("/v/t".into()),
+                media_key: Some(vec![1]),
+                file_sha256: Some(vec![2]),
+                file_enc_sha256: Some(vec![3]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (text, media) = extract_ok(&img);
+        assert_eq!(text, "shot");
+        let media = media.unwrap();
+        assert_eq!(media.kind, MediaKind::Image);
+        assert_eq!(media.width, Some(100));
+        assert!(media.source.is_some());
+        assert!(media.thumbnail.is_none());
+
+        let no_caption = wa::Message {
+            image_message: MessageField::some(wa::message::ImageMessage {
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_ok(&no_caption).0, "Photo");
+
+        let vid = wa::Message {
+            video_message: MessageField::some(wa::message::VideoMessage {
+                seconds: Some(12),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (text, media) = extract_ok(&vid);
+        assert_eq!(text, "Video");
+        assert_eq!(media.unwrap().kind, MediaKind::Video);
+
+        let gif = wa::Message {
+            video_message: MessageField::some(wa::message::VideoMessage {
+                gif_playback: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_ok(&gif).1.unwrap().kind, MediaKind::Gif);
+        assert_eq!(extract_ok(&gif).0, "GIF");
+    }
+
+    #[test]
+    fn extract_sticker_audio_document_location_contact() {
+        let sticker = wa::Message {
+            sticker_message: MessageField::some(wa::message::StickerMessage {
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_ok(&sticker).0, "Sticker");
+        assert_eq!(extract_ok(&sticker).1.unwrap().kind, MediaKind::Sticker);
+
+        let voice = wa::Message {
+            audio_message: MessageField::some(wa::message::AudioMessage {
+                ptt: Some(true),
+                seconds: Some(3),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_ok(&voice).0, "Voice message");
+        assert_eq!(extract_ok(&voice).1.unwrap().kind, MediaKind::Voice);
+
+        let audio = wa::Message {
+            audio_message: MessageField::some(wa::message::AudioMessage {
+                ptt: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_ok(&audio).0, "Audio");
+        assert_eq!(extract_ok(&audio).1.unwrap().kind, MediaKind::Audio);
+
+        let doc = wa::Message {
+            document_message: MessageField::some(wa::message::DocumentMessage {
+                file_name: Some("notes.pdf".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_ok(&doc).0, "notes.pdf");
+        assert_eq!(extract_ok(&doc).1.unwrap().kind, MediaKind::Document);
+
+        let loc = wa::Message {
+            location_message: MessageField::some(wa::message::LocationMessage {
+                name: Some("Park".into()),
+                degrees_latitude: Some(1.5),
+                degrees_longitude: Some(2.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (text, media) = extract_ok(&loc);
+        assert_eq!(text, "Park");
+        let media = media.unwrap();
+        assert_eq!(media.kind, MediaKind::Location);
+        assert_eq!(media.latitude, Some(1.5));
+        assert_eq!(media.longitude, Some(2.5));
+
+        let contact = wa::Message {
+            contact_message: MessageField::some(wa::message::ContactMessage {
+                display_name: Some("Ada".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (text, media) = extract_ok(&contact);
+        assert_eq!(text, "Contact: Ada");
+        assert!(media.is_none());
+    }
+
+    #[test]
+    fn extract_skips_protocol_and_reaction() {
+        use wa::message::protocol_message::Type;
+        let proto = wa::Message {
+            protocol_message: MessageField::some(wa::message::ProtocolMessage {
+                r#type: Some(Type::REVOKE),
+                key: MessageField::some(wa::MessageKey {
+                    id: Some("gone".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(extract(&proto, "c", "id").is_none());
+
+        let reaction = wa::Message {
+            reaction_message: MessageField::some(wa::message::ReactionMessage {
+                text: Some("👍".into()),
+                key: MessageField::some(wa::MessageKey {
+                    id: Some("target".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(extract(&reaction, "c", "id").is_none());
+    }
+
+    #[test]
+    fn quoted_label_for_text_and_media() {
+        assert_eq!(quoted_label(&wa::Message::text("quote me")), "quote me");
+
+        let img = wa::Message {
+            image_message: MessageField::some(wa::message::ImageMessage {
+                caption: Some("cap".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(quoted_label(&img), "cap");
+
+        let img_bare = wa::Message {
+            image_message: MessageField::some(wa::message::ImageMessage {
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(quoted_label(&img_bare), "Photo");
+
+        let doc = wa::Message {
+            document_message: MessageField::some(wa::message::DocumentMessage {
+                file_name: Some("a.pdf".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(quoted_label(&doc), "a.pdf");
+    }
+
+    #[test]
+    fn quote_of_reads_context() {
+        let msg = wa::Message {
+            extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+                text: Some("reply".into()),
+                context_info: MessageField::some(wa::ContextInfo {
+                    stanza_id: Some("orig".into()),
+                    participant: Some("1@s.whatsapp.net".into()),
+                    quoted_message: MessageField::some(wa::Message::text("earlier")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let q = quote_of(&msg).unwrap();
+        assert_eq!(q.id, "orig");
+        assert_eq!(q.sender_jid.as_deref(), Some("1@s.whatsapp.net"));
+        assert_eq!(q.text, "earlier");
+    }
+}

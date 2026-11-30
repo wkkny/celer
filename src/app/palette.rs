@@ -456,3 +456,25 @@ pub(super) struct RowData {
     color: Rgba,
     avatar: Option<PathBuf>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::snippet;
+
+    #[test]
+    fn snippet_truncates_and_centers_match() {
+        assert_eq!(snippet("short", "nope"), "short");
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let s = snippet(long, "0123");
+        assert!(s.starts_with('…'));
+        assert!(s.contains("0123"));
+        assert!(s.chars().count() <= 72); // ellipsis + up to 70
+    }
+
+    #[test]
+    fn snippet_collapses_newlines() {
+        let s = snippet("hello\nworld", "world");
+        assert!(!s.contains('\n'));
+        assert!(s.contains("world"));
+    }
+}

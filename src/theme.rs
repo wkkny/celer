@@ -458,3 +458,29 @@ pub fn danger() -> Rgba {
 pub fn danger_soft() -> Rgba {
     with_active(|a| rgba(a.tokens.danger_soft))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_and_default_for_kind() {
+        let light = get(DEFAULT_LIGHT_ID).unwrap();
+        assert_eq!(light.id, DEFAULT_LIGHT_ID);
+        assert_eq!(light.kind, ThemeKind::Light);
+        let dark = get(DEFAULT_DARK_ID).unwrap();
+        assert_eq!(dark.kind, ThemeKind::Dark);
+        assert!(get("nope").is_none());
+        assert_eq!(default_for_kind(ThemeKind::Light).id, DEFAULT_LIGHT_ID);
+        assert_eq!(default_for_kind(ThemeKind::Dark).id, DEFAULT_DARK_ID);
+    }
+
+    #[test]
+    fn resolve_follow_system_and_fallback() {
+        assert_eq!(resolve("midnight", true, false).id, DEFAULT_LIGHT_ID);
+        assert_eq!(resolve("midnight", true, true).id, DEFAULT_DARK_ID);
+        assert_eq!(resolve("midnight", false, true).id, "midnight");
+        assert_eq!(resolve("missing", false, true).id, DEFAULT_DARK_ID);
+        assert_eq!(resolve("missing", false, false).id, DEFAULT_LIGHT_ID);
+    }
+}

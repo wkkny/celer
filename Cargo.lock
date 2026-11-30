@@ -9370,6 +9370,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "unicode-segmentation",
  "ureq",

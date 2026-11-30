@@ -33,3 +33,23 @@ pub fn categories() -> &'static [Category] {
             .collect()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_quick_and_max() {
+        assert_eq!(DEFAULT_QUICK.len(), 6);
+        assert!(DEFAULT_QUICK.contains(&"👍"));
+        assert_eq!(MAX_QUICK, 8);
+        assert!(MAX_QUICK >= DEFAULT_QUICK.len());
+    }
+
+    #[test]
+    fn categories_are_nonempty() {
+        let cats = categories();
+        assert!(!cats.is_empty());
+        assert!(cats.iter().any(|(name, glyphs)| *name == "Smileys & emotion" && !glyphs.is_empty()));
+    }
+}
