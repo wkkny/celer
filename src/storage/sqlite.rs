@@ -435,6 +435,7 @@ impl Store {
                     avatar_checked: r.get(5)?,
                     messages: Vec::new(),
                     typing: Vec::new(),
+                    members: Vec::new(),
                 })
             })?;
             for row in rows {

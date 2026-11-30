@@ -77,6 +77,37 @@ pub fn link_domain(url: &str) -> String {
     rest.split(['/', '?', '#']).next().unwrap_or(rest).trim_start_matches("www.").to_string()
 }
 
+/// The `@` query the caret is in: when an `@` that starts a word (start of text
+/// or after whitespace/punctuation) sits before `cursor` (a byte offset) with no
+/// whitespace between it and the caret, returns the `@`'s byte offset and the
+/// text between `@` and the caret.
+pub fn mention_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    // Same rule `Store::encode_mentions` uses: alphanumeric or `_` continues a word.
+    fn is_mention_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+    // Snap a byte index back to a char boundary (or 0), never past `text.len()`.
+    let cursor = {
+        let cursor = cursor.min(text.len());
+        if text.is_char_boundary(cursor) {
+            cursor
+        } else {
+            (0..cursor).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0)
+        }
+    };
+    let before = &text[..cursor];
+    let at = before.rfind('@')?;
+    let query = &before[at + 1..];
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let starts_word = before[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_mention_word_char(c));
+    starts_word.then_some((at, query))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +142,31 @@ mod tests {
         assert_eq!(link_domain("https://www.example.com/path?q=1"), "example.com");
         assert_eq!(link_domain("mailto:a@b.co"), "a@b.co");
         assert_eq!(link_domain("a@b.co"), "a@b.co");
+    }
+
+    #[test]
+    fn mention_query_basic_cases() {
+        let text = "hi @an";
+        assert_eq!(mention_query(text, text.len()), Some((3, "an")));
+        assert_eq!(mention_query("@", 1), Some((0, "")));
+        assert_eq!(mention_query("a@b", 3), None);
+        assert_eq!(mention_query("@an x", 5), None);
+        assert_eq!(mention_query("foo@bar", 7), None);
+        assert_eq!(mention_query("hey,@an", 7), Some((4, "an")));
+        assert_eq!(mention_query("@an", 0), None);
+    }
+
+    #[test]
+    fn mention_query_unicode_and_invalid_cursor() {
+        let text = "hi @Анна";
+        assert_eq!(mention_query(text, text.len()), Some((3, "Анна")));
+        // Mid-codepoint cursor: clamp back, still inside the query.
+        let mid = 3 + '@'.len_utf8() + 'А'.len_utf8() / 2; // inside first Cyrillic char
+        assert!(!text.is_char_boundary(mid));
+        assert_eq!(mention_query(text, mid), Some((3, "")));
+        // Past end is fine.
+        assert_eq!(mention_query("@x", 99), Some((0, "x")));
+        // Unicode letter before `@` is a word char → not a mention start.
+        assert_eq!(mention_query("é@x", "é@x".len()), None);
     }
 }

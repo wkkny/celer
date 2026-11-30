@@ -222,6 +222,9 @@ pub struct Chat {
     /// People currently composing in this chat (ephemeral, not persisted).
     #[serde(skip)]
     pub typing: Vec<TypingWho>,
+    /// Group participants from the last `GroupInfo` fetch (empty until then).
+    #[serde(default)]
+    pub members: Vec<Jid>,
 }
 
 /// Someone composing (or recording a voice note) in a chat.
@@ -242,6 +245,7 @@ impl Chat {
             avatar: None,
             avatar_checked: 0,
             typing: Vec::new(),
+            members: Vec::new(),
         }
     }
 

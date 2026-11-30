@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::domain::model::{
     Delivery, HistoryChat, Media, MediaKind, MediaSource, NameKind, Reactor, WaMessage,
 };
+use crate::domain::protocol::{GroupInfo, GroupMember};
 
 use super::*;
 
@@ -600,6 +601,50 @@ fn group_created_opens_then_notice() {
     assert!(open.unwrap() < notice.unwrap());
     assert_ne!(s.list_revision(), list_before);
     assert!(ends_with_redraw(&effects));
+}
+
+#[test]
+fn group_info_caches_members_and_aliases() {
+    let group = "g@g.us";
+    let lid = jid("111@lid");
+    let pn = jid("15551110001@s.whatsapp.net");
+    let mut s = session(Store::default(), Link::Linked);
+    let info = GroupInfo {
+        jid: jid(group),
+        subject: "Trip".into(),
+        description: None,
+        members: vec![
+            GroupMember {
+                jid: lid.clone(),
+                phone: Some(pn.clone()),
+                admin: false,
+                creator: false,
+            },
+            GroupMember {
+                jid: jid("15550001111@s.whatsapp.net"),
+                phone: None,
+                admin: true,
+                creator: true,
+            },
+        ],
+        created: None,
+        announce: false,
+        me_admin: false,
+    };
+
+    let effects = s.apply(WaEvent::GroupInfo(info.clone()), &ctx(None, false, NOW));
+
+    assert!(effects.iter().any(|e| matches!(e, Effect::GroupInfo(_))));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Save)));
+    let chat = s.store.get(&jid(group)).expect("group chat");
+    assert_eq!(chat.name.as_deref(), Some("Trip"));
+    assert_eq!(chat.members, vec![lid.clone(), jid("15550001111@s.whatsapp.net")]);
+    assert_eq!(s.store.canonical(&lid), pn);
+    // Side panel still gets the full GroupInfo effect.
+    match effects.iter().find(|e| matches!(e, Effect::GroupInfo(_))) {
+        Some(Effect::GroupInfo(got)) => assert_eq!(got.members.len(), 2),
+        _ => panic!("expected Effect::GroupInfo"),
+    }
 }
 
 #[test]

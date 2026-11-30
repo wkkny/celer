@@ -179,6 +179,39 @@ fn open_chat_without_unread_skips_mark_read() {
 }
 
 #[test]
+fn open_group_requests_group_info_only_when_uncached() {
+    let group = "120@g.us";
+    let mut store = Store::default();
+    ensure_chat(&mut store, group);
+    let mut s = session(store);
+    let _ = s.badge();
+
+    let first = s.act(Intent::OpenChat(jid(group)), &ctx(None));
+    match find_wa(&first, |c| matches!(c, WaCommand::GroupInfo(_))).expect("GroupInfo") {
+        WaCommand::GroupInfo(j) => assert_eq!(j, &jid(group)),
+        _ => unreachable!(),
+    }
+
+    // Simulate the member list arriving.
+    s.store
+        .set_group_members(&jid(group), vec![(jid("15551110001@s.whatsapp.net"), None)]);
+
+    let second = s.act(Intent::OpenChat(jid(group)), &ctx(None));
+    assert!(find_wa(&second, |c| matches!(c, WaCommand::GroupInfo(_))).is_none());
+}
+
+#[test]
+fn open_one_to_one_never_requests_group_info() {
+    let mut store = Store::default();
+    ensure_chat(&mut store, CHAT);
+    let mut s = session(store);
+    let _ = s.badge();
+
+    let effects = s.act(Intent::OpenChat(jid(CHAT)), &ctx(None));
+    assert!(find_wa(&effects, |c| matches!(c, WaCommand::GroupInfo(_))).is_none());
+}
+
+#[test]
 fn open_chat_stops_composing() {
     let mut store = Store::default();
     ensure_chat(&mut store, CHAT);

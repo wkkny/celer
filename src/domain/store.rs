@@ -50,6 +50,17 @@ pub(crate) struct Revisions {
     avatars: u64,
 }
 
+/// One row of the composer's `@` mention picker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MentionCandidate {
+    /// Who to mention (as the store knows them; the send path re-addresses).
+    pub jid: Jid,
+    /// What the inserted token shows after `@`; equals `Store::mention_name(jid)`.
+    pub name: String,
+    /// Second line: `+<phone>` when known, otherwise `~<push name>`, or empty.
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Contact {
     /// The name saved in your phone's address book.
@@ -580,6 +591,109 @@ impl Store {
         out
     }
 
+    /// Replace the cached participant list for a group chat and learn any
+    /// lid↔phone aliases from the members. No-op when `chat` is missing.
+    pub fn set_group_members(&mut self, chat: &Jid, members: Vec<(Jid, Option<Jid>)>) {
+        if !self.chats.contains_key(chat) {
+            return;
+        }
+        let aliases: Vec<(Jid, Jid)> = members
+            .iter()
+            .filter_map(|(jid, phone)| phone.as_ref().map(|pn| (jid.clone(), pn.clone())))
+            .collect();
+        self.add_aliases(aliases);
+        let jids: Vec<Jid> = members.into_iter().map(|(jid, _)| jid).collect();
+        self.touch_chat(chat);
+        if let Some(c) = self.chats.get_mut(chat) {
+            c.members = jids;
+        }
+    }
+
+    /// People the composer's `@` picker offers in `chat`, filtered by `query`
+    /// (the text typed after `@`). Empty for 1:1 chats. Never includes us.
+    /// Matches name, push name or phone digits, case-insensitively.
+    pub fn mention_candidates(&self, chat: &Jid, query: &str) -> Vec<MentionCandidate> {
+        let Some(chat) = self.get(chat) else {
+            return Vec::new();
+        };
+        if !chat.is_group() {
+            return Vec::new();
+        }
+
+        let mut seen = HashSet::new();
+        let mut jids = Vec::new();
+        let mut push = |j: &Jid| {
+            if self.is_me(j) {
+                return;
+            }
+            let key = self.canonical(j);
+            if seen.insert(key) {
+                jids.push(j.clone());
+            }
+        };
+        for j in &chat.members {
+            push(j);
+        }
+        for j in self.known_mention_targets(chat) {
+            push(&j);
+        }
+
+        let query_lower = query.to_lowercase();
+        let query_digits: String = query.chars().filter(|c| c.is_ascii_digit()).collect();
+
+        let mut matched: Vec<(bool /* prefix */, MentionCandidate)> = jids
+            .into_iter()
+            .filter_map(|jid| {
+                let name = self.mention_name(&jid);
+                let canon = self.canonical(&jid);
+                let phone = canon.phone();
+                let push_name = self
+                    .contacts
+                    .get(&canon)
+                    .and_then(|c| c.push.as_deref())
+                    .filter(|n| is_real_name(n));
+
+                let name_l = name.to_lowercase();
+                let push_l = push_name.map(|p| p.to_lowercase());
+                let matches = query.is_empty()
+                    || name_l.contains(&query_lower)
+                    || push_l.as_ref().is_some_and(|p| p.contains(&query_lower))
+                    || (!query_digits.is_empty()
+                        && phone.as_ref().is_some_and(|p| p.contains(&query_digits)));
+                if !matches {
+                    return None;
+                }
+
+                let is_prefix = query.is_empty()
+                    || name_l.starts_with(&query_lower)
+                    || push_l.as_ref().is_some_and(|p| p.starts_with(&query_lower));
+
+                let detail = if let Some(phone) = phone {
+                    phone
+                } else if let Some(push) = push_name.filter(|p| *p != name.as_str()) {
+                    format!("~{push}")
+                } else {
+                    String::new()
+                };
+
+                Some((
+                    is_prefix,
+                    MentionCandidate {
+                        jid,
+                        name,
+                        detail,
+                    },
+                ))
+            })
+            .collect();
+
+        matched.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+        });
+        matched.into_iter().map(|(_, c)| c).collect()
+    }
+
     /// Encode outgoing `@Name` / `@digits` mentions in a **group** message.
     ///
     /// Replaces each matched token with `@<user part>` of the person's group
@@ -919,6 +1033,7 @@ mod tests {
             avatar: None,
             avatar_checked: 0,
             typing: Vec::new(),
+            members: Vec::new(),
         }
     }
 
@@ -1637,6 +1752,155 @@ mod tests {
 
         store.get_mut(&jid(group)).unwrap().unread = 2;
         assert!(store.has_unread_mention(store.get(&jid(group)).unwrap()));
+    }
+
+    #[test]
+    fn mention_candidates_empty_for_one_to_one() {
+        let mut store = Store::default();
+        let chat = "15551110001@s.whatsapp.net";
+        store.set_names(NameKind::Saved, vec![(jid(chat), "Asha".into())]);
+        store.ensure_chat(&jid(chat));
+        assert!(store.mention_candidates(&jid(chat), "").is_empty());
+        assert!(store.mention_candidates(&jid(chat), "Asha").is_empty());
+    }
+
+    #[test]
+    fn mention_candidates_excludes_me_and_filters() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        let me = jid("15550001111@s.whatsapp.net");
+        store.set_me(vec![me.clone()]);
+        store.set_profile("Me".into(), None);
+        store.ensure_chat(&jid(group));
+        store.set_names(
+            NameKind::Saved,
+            vec![
+                (me.clone(), "Me".into()),
+                (jid("15551110001@s.whatsapp.net"), "Asha".into()),
+                (jid("15551112222@s.whatsapp.net"), "Anna".into()),
+            ],
+        );
+        let bobby_lid = jid("777888999@lid");
+        store.set_names(NameKind::Push, vec![(bobby_lid.clone(), "Bobby".into())]);
+        store.set_group_members(
+            &jid(group),
+            vec![
+                (me.clone(), None),
+                (jid("15551110001@s.whatsapp.net"), None),
+                (jid("15551112222@s.whatsapp.net"), None),
+                (bobby_lid.clone(), None),
+            ],
+        );
+
+        let all = store.mention_candidates(&jid(group), "");
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|c| !store.is_me(&c.jid)));
+        assert_eq!(all[0].name, "Anna");
+        assert_eq!(all[1].name, "Asha");
+        assert_eq!(all[2].name, "Bobby");
+        // Push-only lid: name is the push name, so no `~` detail and no phone.
+        assert_eq!(all[2].detail, String::new());
+
+        let by_name = store.mention_candidates(&jid(group), "as");
+        assert_eq!(by_name.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Asha"]);
+
+        let by_push = store.mention_candidates(&jid(group), "obb");
+        assert_eq!(by_push.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Bobby"]);
+
+        let by_phone = store.mention_candidates(&jid(group), "511122");
+        assert_eq!(by_phone.len(), 1);
+        assert_eq!(by_phone[0].name, "Anna");
+        assert_eq!(by_phone[0].detail, "+15551112222");
+    }
+
+    #[test]
+    fn mention_candidates_prefix_before_substring_then_name() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        store.ensure_chat(&jid(group));
+        store.set_names(
+            NameKind::Saved,
+            vec![
+                (jid("1@s.whatsapp.net"), "Annabel".into()),
+                (jid("2@s.whatsapp.net"), "Diana".into()),
+                (jid("3@s.whatsapp.net"), "Ann".into()),
+            ],
+        );
+        store.set_group_members(
+            &jid(group),
+            vec![
+                (jid("1@s.whatsapp.net"), None),
+                (jid("2@s.whatsapp.net"), None),
+                (jid("3@s.whatsapp.net"), None),
+            ],
+        );
+        let names: Vec<_> = store
+            .mention_candidates(&jid(group), "an")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        // Prefix: Ann, Annabel; substring: Diana. Then by name.
+        assert_eq!(names, vec!["Ann", "Annabel", "Diana"]);
+    }
+
+    #[test]
+    fn mention_candidates_dedupes_lid_and_phone_and_unions_history() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        let pn = jid("15551113333@s.whatsapp.net");
+        let lid = jid("999888777@lid");
+        store.ensure_chat(&jid(group));
+        store.set_names(NameKind::Saved, vec![(pn.clone(), "Cara".into())]);
+        store.set_group_members(&jid(group), vec![(lid.clone(), Some(pn.clone()))]);
+        // History also saw the phone JID.
+        seed_group_member(&mut store, group, pn.as_str(), "Cara", 1);
+
+        let cands = store.mention_candidates(&jid(group), "car");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].name, "Cara");
+        assert_eq!(cands[0].detail, "+15551113333");
+        // Prefer the cached member JID (lid).
+        assert_eq!(cands[0].jid, lid);
+
+        // Member only in history, not yet in GroupInfo cache.
+        seed_group_member(&mut store, group, "15551114444@s.whatsapp.net", "Dee", 2);
+        let names: Vec<_> = store
+            .mention_candidates(&jid(group), "")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert!(names.contains(&"Cara".to_string()));
+        assert!(names.contains(&"Dee".to_string()));
+    }
+
+    #[test]
+    fn mention_candidates_detail_push_when_no_phone() {
+        let mut store = Store::default();
+        let group = "120@g.us";
+        let lid = jid("111222333@lid");
+        store.ensure_chat(&jid(group));
+        store.set_names(NameKind::Saved, vec![(lid.clone(), "Eve".into())]);
+        store.set_names(NameKind::Push, vec![(lid.clone(), "Evie".into())]);
+        store.set_group_members(&jid(group), vec![(lid.clone(), None)]);
+
+        let cands = store.mention_candidates(&jid(group), "");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].name, "Eve");
+        assert_eq!(cands[0].detail, "~Evie");
+    }
+
+    #[test]
+    fn set_group_members_learns_aliases_and_bumps_revision() {
+        let mut store = Store::default();
+        let group = jid("120@g.us");
+        store.ensure_chat(&group);
+        let rev = store.chat_revision(&group);
+        let lid = jid("999@lid");
+        let pn = jid("15551119999@s.whatsapp.net");
+        store.set_group_members(&group, vec![(lid.clone(), Some(pn.clone()))]);
+        assert!(store.chat_revision(&group) > rev);
+        assert_eq!(store.get(&group).unwrap().members, vec![lid.clone()]);
+        assert_eq!(store.canonical(&lid), pn);
     }
 
 }

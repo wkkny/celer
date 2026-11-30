@@ -305,13 +305,17 @@ impl Session {
                 self.stop_composing(&mut effects);
                 if let Some(chat) = self.store.get_mut(&jid) {
                     let receipts = chat.unread_receipts();
+                    let need_members = chat.is_group() && chat.members.is_empty();
                     chat.unread = 0;
                     effects.push(Effect::ClearNotification(jid.clone()));
                     if !receipts.is_empty() {
                         effects.push(Effect::Wa(WaCommand::MarkRead {
-                            chat: jid,
+                            chat: jid.clone(),
                             messages: receipts,
                         }));
+                    }
+                    if need_members {
+                        effects.push(Effect::Wa(WaCommand::GroupInfo(jid)));
                     }
                     effects.push(Effect::Save);
                 }
@@ -770,7 +774,15 @@ impl Session {
             WaEvent::GroupInfo(info) => {
                 self.store
                     .set_names(NameKind::Saved, vec![(info.jid.clone(), info.subject.clone())]);
+                self.store.ensure_chat(&info.jid);
+                let members: Vec<(Jid, Option<Jid>)> = info
+                    .members
+                    .iter()
+                    .map(|m| (m.jid.clone(), m.phone.clone()))
+                    .collect();
+                self.store.set_group_members(&info.jid, members);
                 effects.push(Effect::GroupInfo(info));
+                effects.push(Effect::Save);
             }
             WaEvent::GroupLeft { jid } => {
                 effects.push(Effect::GroupLeft(jid));

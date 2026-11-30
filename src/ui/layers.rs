@@ -4,6 +4,7 @@
 
 use std::time::Instant;
 
+use super::mention_picker::MentionPicker;
 use super::palette::Palette;
 use super::panels::GroupPanel;
 use super::viewer::Viewer;
@@ -36,6 +37,10 @@ pub(super) struct ComposerState {
     pub tab: super::ComposerTab,
     /// When a click outside last closed the grid (so its own button can't reopen it).
     pub emoji_closed: Option<Instant>,
+    /// Active `@` mention suggestions above the composer.
+    pub mention: Option<MentionPicker>,
+    /// `@` byte offset dismissed via Esc, kept closed until the caret leaves it.
+    pub mention_dismissed: Option<usize>,
 }
 
 impl Celer {

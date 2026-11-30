@@ -28,6 +28,7 @@ mod seek;
 mod link;
 mod updates;
 mod links;
+mod mention_picker;
 mod palette;
 mod panels;
 mod settings_page;
@@ -54,7 +55,9 @@ use icons::{Icon, icon};
 use fields::{area, line};
 use tooltip::{tip, tip_detail, tip_key};
 use video::VideoPlayer;
-use gpui_kit::component::input::{Escape, InputEvent as FieldEvent, InputState, TextareaState};
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, InputEvent as FieldEvent, InputState, MoveDown, MoveUp, TextareaState,
+};
 use crate::wa::{self, QuoteTarget, WaCommand, WaEvent, WaHandle};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,6 +111,8 @@ pub struct Celer {
     palette_input: Entity<InputState>,
     /// The switcher's results list (section labels and rows of different heights).
     palette_scroll: ListState,
+    /// Scroll state for the composer's `@` mention popup.
+    mention_scroll: ListState,
     /// A message to scroll to once its conversation has been built.
     pending_jump: Option<MessageId>,
     viewer_focus: FocusHandle,
@@ -213,9 +218,17 @@ impl Celer {
                     this.on_composer_change(cx);
                     cx.notify();
                 }
-                FieldEvent::PressEnter { secondary: false, shift: false } => this.send_message(window, cx),
+                FieldEvent::PressEnter { secondary: false, shift: false } => {
+                    if this.mention_picker_open() {
+                        this.accept_mention(None, window, cx);
+                    } else {
+                        this.send_message(window, cx);
+                    }
+                }
+                FieldEvent::Blur => this.close_mention_picker(cx),
                 _ => {}
             }),
+            cx.observe(&composer, |this, _, cx| this.sync_mention_picker(cx)),
         ];
 
         // Clicked notifications open their chat.
@@ -295,6 +308,7 @@ impl Celer {
             side_panel: None,
             palette_input,
             palette_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
+            mention_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
             pending_jump: None,
             viewer_focus: cx.focus_handle(),
             picker_search,
@@ -386,14 +400,17 @@ impl Celer {
                     self.selected = None;
                     self.conversation = None;
                     self.confirm_logout = false;
+                    self.close_mention_picker(cx);
                 }
                 Effect::CloseChat => {
                     self.selected = None;
                     self.conversation = None;
+                    self.close_mention_picker(cx);
                 }
                 Effect::OpenChat(chat) => {
                     self.selected = Some(chat);
                     self.jump_to_latest = true;
+                    self.close_mention_picker(cx);
                 }
                 Effect::ClearNotification(chat) => notify::clear(chat.as_str()),
                 Effect::RemoveFile(path) => {
@@ -750,6 +767,7 @@ impl Celer {
         }
         self.selected = Some(jid);
         self.jump_to_latest = true;
+        self.close_mention_picker(cx);
         fields::clear_area(&self.composer, window, cx);
         self.composer
             .update(cx, |c, cx| c.set_placeholder(format!("Message {name}"), window, cx));
@@ -766,6 +784,7 @@ impl Celer {
     }
 
     fn on_composer_change(&mut self, cx: &mut Context<Self>) {
+        self.sync_mention_picker(cx);
         let Some(chat) = self.selected.clone() else { return };
         let empty = fields::area_value_trimmed(&self.composer, cx).is_empty();
         self.act(Intent::ComposerChanged { chat, empty }, cx);
@@ -891,9 +910,11 @@ impl Celer {
     fn send_files(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone() else { return };
         let caption = Some(fields::area_value_trimmed(&self.composer, cx)).filter(|c| !c.is_empty());
+        let mentions = if caption.is_some() { self.composer_mentions(cx) } else { Vec::new() };
         let quote = self.composer_state.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
         let files = paths.into_iter().filter(|p| p.is_file()).map(outgoing_file).collect();
-        self.act(Intent::SendFiles { chat: jid, files, caption, quote, mentions: Vec::new() }, cx);
+        self.act(Intent::SendFiles { chat: jid, files, caption, quote, mentions }, cx);
+        self.close_mention_picker(cx);
         fields::clear_area(&self.composer, window, cx);
     }
 
@@ -965,8 +986,10 @@ impl Celer {
         if text.is_empty() {
             return;
         }
+        let mentions = self.composer_mentions(cx);
         let quote = self.composer_state.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
-        self.act(Intent::SendText { chat: jid, text, quote, mentions: Vec::new() }, cx);
+        self.act(Intent::SendText { chat: jid, text, quote, mentions }, cx);
+        self.close_mention_picker(cx);
         fields::clear_area(&self.composer, window, cx);
     }
 
@@ -1433,7 +1456,14 @@ impl Celer {
                     .h(px(48.))
                     .pl(px(16.))
                     .pr(px(8.))
-                    .child(div().flex().items_center().flex_1().min_w_0().child(area(&self.composer)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .child(area(&self.composer).token(mention_picker::render_token)),
+                    )
                     .child(
                         field_button("composer-emoji", Icon::Smile, self.composer_state.emoji_open)
                             .tooltip(tip("Emoji"))
@@ -1448,13 +1478,45 @@ impl Celer {
 
         // Sits on the chat wallpaper so the card reads as floating over it.
         div()
+            .relative()
             .flex()
             .items_end()
             .flex_none()
             .px(px(16.))
             .pt(px(8.))
             .pb(px(16.))
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                if this.mention_picker_open() {
+                    this.move_mention_picker(-1, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                if this.mention_picker_open() {
+                    this.move_mention_picker(1, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if this.mention_picker_open() && !action.secondary && !action.shift {
+                    this.accept_mention(None, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.mention_picker_open() {
+                    this.accept_mention(None, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.mention_picker_open() {
+                    this.dismiss_mention_picker(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(card)
+            .children(self.render_mention_picker(cx))
     }
 
     /// Your GIFs or stickers, gathered from every chat, as a tappable grid.
