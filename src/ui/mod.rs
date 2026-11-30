@@ -3053,10 +3053,10 @@ fn clock(secs: f64) -> String {
 
 fn media_card_at(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>) -> impl IntoElement {
     // Inside our own (green) bubbles everything goes light.
-    let (card_bg, title_color, detail_color, edge) = if on_accent {
-        (rgba(0xffffff_26), rgb(0xffffff), rgba(0xffffff_cc), rgba(0xffffff_66))
+    let (title_color, detail_color, edge) = if on_accent {
+        (rgb(0xffffff), rgba(0xffffff_cc), rgba(0xffffff_66))
     } else {
-        (theme::overlay_soft(), theme::text_primary(), theme::text_secondary(), theme::divider())
+        (theme::text_primary(), theme::text_secondary(), theme::divider())
     };
     let (lead, title, detail): (Icon, SharedString, Option<SharedString>) = match m.kind {
         MediaKind::Voice => (Icon::Mic, "Voice message".into(), m.duration.clone()),
@@ -3082,9 +3082,10 @@ fn media_card_at(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>) -> im
         .items_center()
         .gap_3()
         .w(px(280.))
-        .p_2()
-        .rounded(px(12.))
-        .bg(card_bg)
+        // No box of its own: the icon, name and button sit straight in the
+        // message bubble (one bubble, not a card inside a bubble).
+        .px(px(4.))
+        .py(px(2.))
         .child(
             div()
                 .flex()
