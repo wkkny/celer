@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
@@ -43,7 +44,37 @@ pub fn fetch_manifest(channel: Channel) -> Result<Manifest, String> {
 /// Downloads the zip into the data folder's `updates/`, checks its SHA-256
 /// against the manifest, unpacks it, and returns the path of the unpacked
 /// `Celer.app`, ready for `install`.
-pub fn download(manifest: &Manifest) -> Result<PathBuf, String> {
+/// How far a download has got. Written by the download thread, read by the
+/// UI to draw progress.
+#[derive(Debug, Default)]
+pub struct Progress {
+    done: AtomicU64,
+    /// 0 until the server says how big the file is.
+    total: AtomicU64,
+}
+
+impl Progress {
+    /// 0..=1, or `None` while the size is unknown.
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total.load(Ordering::Relaxed);
+        (total > 0).then(|| (self.done.load(Ordering::Relaxed) as f64 / total as f64).min(1.) as f32)
+    }
+}
+
+/// Copies `reader` into `writer`, counting bytes into `progress`.
+fn copy_counting(reader: &mut impl Read, writer: &mut impl Write, progress: &Progress) -> io::Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buf[..n])?;
+        progress.done.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+pub fn download(manifest: &Manifest, progress: &Progress) -> Result<PathBuf, String> {
     let updates = crate::storage::paths::data_dir().join("updates");
     if updates.exists() {
         fs::remove_dir_all(&updates).map_err(|e| format!("clearing updates dir: {e}"))?;
@@ -56,10 +87,11 @@ pub fn download(manifest: &Manifest) -> Result<PathBuf, String> {
             .header("User-Agent", "Celer-updater")
             .call()
             .map_err(|e| format!("downloading update: {e}"))?;
+        progress.total.store(response.body().content_length().unwrap_or(0), Ordering::Relaxed);
         let mut reader = response.body_mut().as_reader();
         let mut file =
             File::create(&zip_path).map_err(|e| format!("creating zip file: {e}"))?;
-        io::copy(&mut reader, &mut file).map_err(|e| format!("writing zip: {e}"))?;
+        copy_counting(&mut reader, &mut file, progress).map_err(|e| format!("writing zip: {e}"))?;
         file.flush().map_err(|e| format!("flushing zip: {e}"))?;
     }
 
@@ -282,5 +314,16 @@ mod tests {
         fs::create_dir_all(cargo_exe.parent().unwrap()).unwrap();
         File::create(&cargo_exe).unwrap();
         assert_eq!(find_app_bundle(&cargo_exe), None);
+    }
+
+    #[test]
+    fn progress_counts_bytes_against_the_total() {
+        let progress = Progress::default();
+        assert_eq!(progress.fraction(), None);
+        progress.total.store(4, Ordering::Relaxed);
+        let mut out = Vec::new();
+        copy_counting(&mut &b"ab"[..], &mut out, &progress).unwrap();
+        assert_eq!(out, b"ab");
+        assert_eq!(progress.fraction(), Some(0.5));
     }
 }

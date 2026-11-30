@@ -3,6 +3,7 @@
 //! The decision is `domain::update::is_update`; the I/O is `crate::update`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::*;
 use crate::domain::update::{BuildInfo, Channel, Manifest, is_update};
@@ -20,7 +21,8 @@ pub(super) enum UpdateState {
     /// Newer build published, but this copy can't replace itself (not
     /// running from Celer.app, e.g. `cargo run`).
     Available(Manifest),
-    Downloading(Manifest),
+    /// Fetching the new build; `Progress` is filled in as bytes arrive.
+    Downloading(Manifest, Arc<update::Progress>),
     /// Downloaded and verified; restarting installs it.
     Ready { manifest: Manifest, staged: PathBuf },
     Failed(String),
@@ -48,7 +50,7 @@ impl Celer {
     /// Looks for a newer build on the chosen channel and, if this copy can
     /// install it, downloads it. `manual`: the user asked, so say what happened.
     pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Ready { .. }) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(..) | UpdateState::Ready { .. }) {
             return;
         }
         let channel = self.settings.update_channel;
@@ -90,11 +92,12 @@ impl Celer {
             cx.notify();
             return;
         }
-        self.update = UpdateState::Downloading(manifest.clone());
+        let progress = Arc::new(update::Progress::default());
+        self.update = UpdateState::Downloading(manifest.clone(), progress.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let m = manifest.clone();
-            let staged = cx.background_executor().spawn(async move { update::download(&m) }).await;
+            let staged = cx.background_executor().spawn(async move { update::download(&m, &progress) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.update = match staged {
                     Ok(staged) => UpdateState::Ready { manifest, staged },
@@ -142,14 +145,21 @@ impl Celer {
             UpdateState::Checking => "Checking…".into(),
             UpdateState::UpToDate => "Up to date".into(),
             UpdateState::Available(m) => format!("{} is available", m.version),
-            UpdateState::Downloading(m) => format!("Downloading {}…", m.version),
+            UpdateState::Downloading(m, progress) => match progress.fraction() {
+                Some(f) => format!("Downloading {} · {}%", m.version, (f * 100.) as u32),
+                None => format!("Downloading {}…", m.version),
+            },
             UpdateState::Ready { manifest, .. } => format!("{} is ready: restart to update", manifest.version),
             UpdateState::Failed(e) => format!("Last check failed: {e}"),
         }
     }
 
-    /// A small "restart to update" pill once an update is downloaded.
+    /// Top-right pill: download progress while an update comes in, then
+    /// "Restart to update".
     pub(super) fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let UpdateState::Downloading(m, progress) = &self.update {
+            return Some(download_pill(m, progress.clone()));
+        }
         let UpdateState::Ready { manifest, .. } = &self.update else { return None };
         Some(
             div()
@@ -179,4 +189,85 @@ impl Celer {
                 .into_any_element(),
         )
     }
+}
+
+/// "Downloading update · 42%" beside a progress ring; redraws a few times a
+/// second (which also keeps the Settings status line current).
+fn download_pill(manifest: &Manifest, progress: Arc<update::Progress>) -> AnyElement {
+    use gpui::AnimationExt;
+    let _ = manifest;
+    div()
+        .absolute()
+        .top(px(10.))
+        .right(px(16.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl(px(8.))
+                .pr_3()
+                .py(px(6.))
+                .rounded_full()
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::divider())
+                .shadow_md()
+                .text_xs()
+                .text_color(theme::text_primary())
+                .with_animation(
+                    "update-progress",
+                    gpui::Animation::new(Duration::from_secs(1)).repeat().with_max_fps(15.),
+                    move |el, _| {
+                        let fraction = progress.fraction();
+                        el.child(progress_ring(fraction.unwrap_or(0.), 16.)).child(match fraction {
+                            Some(f) => format!("Downloading update · {}%", (f * 100.) as u32),
+                            None => "Downloading update…".to_string(),
+                        })
+                    },
+                ),
+        )
+        .into_any_element()
+}
+
+/// A ring that fills clockwise from the top: a faint full track, then the
+/// accent arc for `fraction` (0..=1).
+fn progress_ring(fraction: f32, size: f32) -> impl IntoElement {
+    let (track, fill) = (theme::divider(), theme::accent());
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let stroke = px(2.5);
+            let r = (size - 2.5) / 2.;
+            let c = bounds.center();
+            let at = |turn: f32| {
+                let a = turn * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                gpui::point(c.x + px(r * a.cos()), c.y + px(r * a.sin()))
+            };
+            let arc = |from: f32, to: f32| {
+                let mut b = gpui::PathBuilder::stroke(stroke);
+                b.move_to(at(from));
+                b.arc_to(gpui::point(px(r), px(r)), px(0.), to - from > 0.5, true, at(to));
+                b.build().ok()
+            };
+            // The track as two halves (one arc can't draw a full circle).
+            for (from, to) in [(0., 0.5), (0.5, 1.)] {
+                if let Some(path) = arc(from, to) {
+                    window.paint_path(path, track);
+                }
+            }
+            let f = fraction.clamp(0., 1.);
+            if f > 0.002 {
+                // A full ring also needs two halves.
+                let segments: &[(f32, f32)] = if f >= 0.999 { &[(0., 0.5), (0.5, 1.)] } else { &[(0., f)] };
+                for &(from, to) in segments {
+                    if let Some(path) = arc(from, to) {
+                        window.paint_path(path, fill);
+                    }
+                }
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
 }
