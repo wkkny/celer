@@ -44,19 +44,22 @@ fn snippet(text: &str, query_lower: &str) -> String {
 
 impl Wpui {
     pub(super) fn open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() {
+        if self.palette().is_some() {
             self.close_palette(window, cx);
             return;
         }
         crate::fields::clear(&self.palette_input, window, cx);
-        self.palette = Some(Palette { results: Vec::new(), selected: 0 });
+        self.set_overlay(Some(Overlay::Palette(Palette { results: Vec::new(), selected: 0 })));
         self.refresh_palette(cx);
         window.focus(&self.palette_input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
+        if self.palette().is_none() {
+            return;
+        }
+        self.set_overlay(None);
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -144,7 +147,7 @@ impl Wpui {
             results.extend(themes);
         }
 
-        if let Some(p) = &mut self.palette {
+        if let Some(p) = self.palette_mut() {
             p.results = results;
             p.selected = 0;
         }
@@ -152,20 +155,23 @@ impl Wpui {
     }
 
     pub(super) fn move_palette(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.palette
-            && !p.results.is_empty()
-        {
+        let selected = {
+            let Some(p) = self.palette_mut() else { return };
+            if p.results.is_empty() {
+                return;
+            }
             let len = p.results.len() as isize;
             p.selected = ((p.selected as isize + delta).rem_euclid(len)) as usize;
-            self.palette_scroll.scroll_to_item(p.selected, gpui::ScrollStrategy::Center);
-            cx.notify();
-        }
+            p.selected
+        };
+        self.palette_scroll.scroll_to_item(selected, gpui::ScrollStrategy::Center);
+        cx.notify();
     }
 
     pub(super) fn activate_palette(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = &self.palette else { return };
+        let Some(p) = self.palette() else { return };
         let Some(item) = p.results.get(index.unwrap_or(p.selected)).cloned() else { return };
-        self.palette = None;
+        self.set_overlay(None);
         match item {
             PaletteItem::Contact { jid, .. } => self.start_chat(jid, window, cx),
             PaletteItem::Chat { jid } => self.open_chat(jid, window, cx),
@@ -187,7 +193,7 @@ impl Wpui {
     }
 
     pub(super) fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = self.palette.as_ref()?;
+        let p = self.palette()?;
         let query = crate::fields::value(&self.palette_input, cx);
         let view = cx.entity().downgrade();
 

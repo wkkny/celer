@@ -102,24 +102,23 @@ impl Wpui {
 
     pub(super) fn open_group_panel(&mut self, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone().filter(|j| j.is_group()) else { return };
-        if self.group_panel.as_ref().is_some_and(|p| p.jid == jid) {
-            self.group_panel = None;
+        if self.group_panel().is_some_and(|p| p.jid == jid) {
+            self.side_panel = None;
         } else {
             self.wa.send(WaCommand::GroupInfo(jid.clone()));
-            self.links_panel = false;
-            self.group_panel = Some(GroupPanel { jid, info: None, editing: None, confirm_leave: false });
+            self.side_panel = Some(SidePanel::Group(GroupPanel { jid, info: None, editing: None, confirm_leave: false }));
         }
         cx.notify();
     }
 
     fn group_action(&mut self, action: GroupAction, cx: &mut Context<Self>) {
-        let Some(panel) = &self.group_panel else { return };
+        let Some(panel) = self.group_panel() else { return };
         self.wa.send(WaCommand::Group { jid: panel.jid.clone(), action });
         cx.notify();
     }
 
     fn start_edit(&mut self, field: EditField, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = &mut self.group_panel else { return };
+        let Some(panel) = self.group_panel_mut() else { return };
         let current = panel.info.as_ref().map(|i| match field {
             EditField::Subject => i.subject.clone(),
             EditField::Description => i.description.clone().unwrap_or_default(),
@@ -131,7 +130,7 @@ impl Wpui {
     }
 
     pub(super) fn commit_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(field) = self.group_panel.as_mut().and_then(|p| p.editing.take()) else { return };
+        let Some(field) = self.group_panel_mut().and_then(|p| p.editing.take()) else { return };
         let text = crate::fields::value_trimmed(&self.edit_input, cx);
         let action = match field {
             EditField::Subject if !text.is_empty() => GroupAction::Rename(text),
@@ -142,7 +141,7 @@ impl Wpui {
     }
 
     pub(super) fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        if let Some(panel) = &mut self.group_panel {
+        if let Some(panel) = self.group_panel_mut() {
             panel.editing = None;
         }
         cx.notify();
@@ -440,8 +439,10 @@ impl Wpui {
                             .hover(|s| s.bg(theme::search_bg()))
                             .child(icon(Icon::X, px(20.)).text_color(theme::text_secondary()))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.group_panel = None;
-                                cx.notify();
+                                if this.group_panel().is_some() {
+                                    this.side_panel = None;
+                                    cx.notify();
+                                }
                             })),
                     )
                     .child(div().font_weight(FontWeight::MEDIUM).child("Group info")),
@@ -661,7 +662,7 @@ impl Wpui {
                     .child(icon(Icon::LogOut, px(18.)).text_color(theme::danger()))
                     .child(leave_label)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let Some(panel) = &mut this.group_panel else { return };
+                        let Some(panel) = this.group_panel_mut() else { return };
                         if panel.confirm_leave {
                             panel.confirm_leave = false;
                             this.group_action(GroupAction::Leave, cx);

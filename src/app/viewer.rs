@@ -42,20 +42,22 @@ impl Wpui {
             .map(|m| m.id.clone())
             .collect();
         let Some(index) = items.iter().position(|i| i == id) else { return };
-        self.viewer = Some(Viewer { chat: chat.clone(), items, index });
+        self.set_overlay(Some(Overlay::Viewer(Viewer { chat: chat.clone(), items, index })));
         window.focus(&self.viewer_focus, cx);
         self.show_current(cx);
     }
 
     pub(super) fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.viewer = None;
-        self.playing.borrow_mut().take();
+        if self.viewer().is_none() {
+            return;
+        }
+        self.set_overlay(None);
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(v) = &mut self.viewer else { return };
+        let Some(v) = self.viewer_mut() else { return };
         let next = v.index as isize + delta;
         if next < 0 || next >= v.items.len() as isize {
             return;
@@ -67,7 +69,7 @@ impl Wpui {
     /// Fetches the current item if needed and starts videos.
     fn show_current(&mut self, cx: &mut Context<Self>) {
         self.playing.borrow_mut().take();
-        let Some(v) = &self.viewer else { return };
+        let Some(v) = self.viewer() else { return };
         let (chat, id) = (v.chat.clone(), v.current().clone());
         let Some(media) = self.session.store.message(&chat, &id).and_then(|m| m.media.clone()) else { return };
         match media.file.as_ref().filter(|f| f.exists()) {
@@ -88,7 +90,7 @@ impl Wpui {
 
     /// A download finished: if it's what the viewer shows, play it.
     pub(super) fn viewer_media_ready(&mut self, chat: &Jid, id: &MessageId, cx: &mut Context<Self>) {
-        if self.viewer.as_ref().is_some_and(|v| &v.chat == chat && v.current() == id) {
+        if self.viewer().is_some_and(|v| &v.chat == chat && v.current() == id) {
             self.show_current(cx);
         }
     }
@@ -102,7 +104,7 @@ impl Wpui {
 
     /// Copies the current file into ~/Downloads.
     fn save_current(&mut self, cx: &mut Context<Self>) {
-        let Some(v) = &self.viewer else { return };
+        let Some(v) = self.viewer() else { return };
         let Some(media) = self.session.store.message(&v.chat, v.current()).and_then(|m| m.media.clone()) else { return };
         let Some(file) = media.file.filter(|f| f.exists()) else {
             self.show_notice("Still downloading…", cx);
@@ -142,7 +144,7 @@ impl Wpui {
     }
 
     pub(super) fn render_viewer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let v = self.viewer.as_ref()?;
+        let v = self.viewer()?;
         let message = self.session.store.message(&v.chat, v.current())?;
         let media = message.media.as_ref()?;
         let (has_prev, has_next) = (v.index > 0, v.index + 1 < v.items.len());

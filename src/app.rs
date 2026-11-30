@@ -13,6 +13,7 @@ use gpui::{
     WeakEntity, Window, div, img, list, prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 
+mod layers;
 mod links;
 mod palette;
 mod panels;
@@ -23,10 +24,9 @@ pub use palette::OpenPalette;
 pub use settings_page::OpenSettings;
 use settings_page::{SettingsTab, StorageUsage};
 use links::{PreviewRow, preview_card, rich_text};
-use palette::Palette;
 
-use panels::{GroupPanel, SidebarMode};
-use viewer::Viewer;
+use layers::{ComposerState, Overlay, SidePanel};
+use panels::SidebarMode;
 
 use crate::data::{self, Store};
 use crate::domain::session::{
@@ -71,19 +71,12 @@ pub struct Wpui {
     previews_requested: HashSet<(Jid, MessageId)>,
     /// Downloads the user clicked on: open them when they land.
     open_when_downloaded: HashSet<(Jid, MessageId)>,
-    /// The message the next send replies to.
-    replying: Option<ReplyDraft>,
-    /// The emoji grid for typing is open.
-    composer_emoji: bool,
-    /// Which tab of that grid: emoji, your GIFs or your stickers.
-    composer_tab: ComposerTab,
-    /// When a click outside last closed it (so its own button can't reopen it).
-    composer_emoji_closed: Option<Instant>,
+    /// Reply draft and the emoji / GIF / sticker grid.
+    composer_state: ComposerState,
     /// The message whose reaction picker is open (shared with row rendering).
     reaction_picker: Rc<RefCell<Option<Picker>>>,
     sidebar_mode: SidebarMode,
     settings: crate::settings::Settings,
-    settings_open: bool,
     /// The name on the Settings page is being edited.
     editing_name: bool,
     settings_tab: SettingsTab,
@@ -93,23 +86,20 @@ pub struct Wpui {
     storage: Option<StorageUsage>,
     _appearance: Subscription,
     _activation: Subscription,
-    /// The ⌘K switcher, when open.
-    palette: Option<Palette>,
+    /// Settings, the ⌘K switcher or the media viewer, when one is open.
+    overlay: Option<Overlay>,
+    /// Group info or shared links beside the conversation.
+    side_panel: Option<SidePanel>,
     palette_input: Entity<InputState>,
     palette_scroll: UniformListScrollHandle,
     /// A message to scroll to once its conversation has been built.
     pending_jump: Option<MessageId>,
-    /// The full-window media viewer, when open.
-    viewer: Option<Viewer>,
     viewer_focus: FocusHandle,
     /// Search box of the new-chat / member pickers.
     picker_search: Entity<InputState>,
     group_name: Entity<InputState>,
     /// Inline editor for a group's name or description.
     edit_input: Entity<InputState>,
-    group_panel: Option<GroupPanel>,
-    /// The "Links" panel for the open chat.
-    links_panel: bool,
     /// Short message shown at the bottom of the window.
     notice: Option<SharedString>,
     notice_seq: u64,
@@ -260,14 +250,10 @@ impl Wpui {
             previews_requested: HashSet::new(),
             playing: Rc::new(RefCell::new(None)),
             gif_players: Rc::new(RefCell::new(Vec::new())),
-            replying: None,
+            composer_state: ComposerState::default(),
             reaction_picker: Rc::new(RefCell::new(None)),
-            composer_emoji: false,
-            composer_tab: ComposerTab::Emoji,
-            composer_emoji_closed: None,
             sidebar_mode: SidebarMode::Chats,
             settings,
-            settings_open: false,
             editing_name: false,
             settings_tab: SettingsTab::Account,
             settings_focus: cx.focus_handle(),
@@ -275,17 +261,15 @@ impl Wpui {
             storage: None,
             _appearance: appearance,
             _activation: activation,
-            palette: None,
+            overlay: None,
+            side_panel: None,
             palette_input,
             palette_scroll: UniformListScrollHandle::new(),
             pending_jump: None,
-            viewer: None,
             viewer_focus: cx.focus_handle(),
             picker_search,
             group_name,
             edit_input,
-            group_panel: None,
-            links_panel: false,
             notice: None,
             notice_seq: 0,
             pending_number: None,
@@ -403,13 +387,13 @@ impl Wpui {
                     }
                 }
                 Effect::GroupInfo(info) => {
-                    if let Some(panel) = self.group_panel.as_mut().filter(|p| p.jid == info.jid) {
+                    if let Some(panel) = self.group_panel_mut().filter(|p| p.jid == info.jid) {
                         panel.info = Some(info);
                     }
                 }
                 Effect::GroupLeft(jid) => {
-                    if self.group_panel.as_ref().is_some_and(|p| p.jid == jid) {
-                        self.group_panel = None;
+                    if self.group_panel().is_some_and(|p| p.jid == jid) {
+                        self.side_panel = None;
                     }
                 }
                 Effect::MediaReady { chat, id, path, needs_preview } => {
@@ -671,8 +655,8 @@ impl Wpui {
         self.playing.borrow_mut().take();
         self.gif_players.borrow_mut().clear();
         self.reaction_picker.borrow_mut().take();
-        if self.group_panel.as_ref().is_some_and(|p| p.jid != jid) {
-            self.group_panel = None;
+        if self.group_panel().is_some_and(|p| p.jid != jid) {
+            self.side_panel = None;
         }
         self.selected = Some(jid);
         self.jump_to_latest = true;
@@ -705,7 +689,7 @@ impl Wpui {
                 ),
             }
         };
-        self.replying = Some(ReplyDraft { chat: chat.clone(), target, name: name.into(), color });
+        self.composer_state.replying = Some(ReplyDraft { chat: chat.clone(), target, name: name.into(), color });
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -751,8 +735,8 @@ impl Wpui {
 
     fn close_reaction_picker(&mut self, cx: &mut Context<Self>) {
         let had_picker = self.reaction_picker.borrow_mut().take().is_some();
-        if std::mem::take(&mut self.composer_emoji) {
-            self.composer_emoji_closed = Some(Instant::now());
+        if std::mem::take(&mut self.composer_state.emoji_open) {
+            self.composer_state.emoji_closed = Some(Instant::now());
             cx.notify();
         } else if had_picker {
             cx.notify();
@@ -762,9 +746,9 @@ impl Wpui {
     fn toggle_composer_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reaction_picker.borrow_mut().take();
         // The mouse-down outside the grid already closed it: that was this click.
-        let just_closed = self.composer_emoji_closed.take().is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-        self.composer_emoji = !self.composer_emoji && !just_closed;
-        if self.composer_emoji {
+        let just_closed = self.composer_state.emoji_closed.take().is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+        self.composer_state.emoji_open = !self.composer_state.emoji_open && !just_closed;
+        if self.composer_state.emoji_open {
             self.fetch_saved_stickers(cx);
         }
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
@@ -802,7 +786,7 @@ impl Wpui {
     fn send_files(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone() else { return };
         let caption = Some(fields::area_value_trimmed(&self.composer, cx)).filter(|c| !c.is_empty());
-        let quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
+        let quote = self.composer_state.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
         let files = paths.into_iter().filter(|p| p.is_file()).map(outgoing_file).collect();
         self.act(Intent::SendFiles { chat: jid, files, caption, quote }, cx);
         fields::clear_area(&self.composer, window, cx);
@@ -811,7 +795,7 @@ impl Wpui {
     /// Stickers are tiny: fetch the ones the Stickers tab shows so the grid
     /// fills in (most arrived without a file of their own).
     fn fetch_saved_stickers(&mut self, cx: &mut Context<Self>) {
-        let kind = match self.composer_tab {
+        let kind = match self.composer_state.tab {
             ComposerTab::Stickers => MediaKind::Sticker,
             ComposerTab::Gifs => MediaKind::Gif,
             ComposerTab::Emoji => return,
@@ -866,7 +850,7 @@ impl Wpui {
     /// Sends a GIF or sticker from the picker to the open chat.
     fn send_saved(&mut self, media: Media, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone() else { return };
-        self.composer_emoji = false;
+        self.composer_state.emoji_open = false;
         self.act(Intent::SendSaved { chat: jid, media }, cx);
     }
 
@@ -876,7 +860,7 @@ impl Wpui {
         if text.is_empty() {
             return;
         }
-        let quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
+        let quote = self.composer_state.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
         self.act(Intent::SendText { chat: jid, text, quote }, cx);
         fields::clear_area(&self.composer, window, cx);
     }
@@ -1243,10 +1227,10 @@ impl Wpui {
             .size(px(34.))
             .rounded_full()
             .cursor_pointer()
-            .when(self.settings_open, |el| el.bg(theme::divider()))
+            .when(self.settings_open(), |el| el.bg(theme::divider()))
             .hover(|s| s.bg(theme::divider()))
             .tooltip(tip_key("Settings", "⌘,"))
-            .child(icon(Icon::Settings, px(18.)).text_color(if self.settings_open {
+            .child(icon(Icon::Settings, px(18.)).text_color(if self.settings_open() {
                 theme::accent_dark()
             } else {
                 theme::text_secondary()
@@ -1417,7 +1401,7 @@ impl Wpui {
                             .p(px(7.))
                             .rounded_full()
                             .cursor_pointer()
-                            .when(self.links_panel, |el| el.bg(theme::divider()))
+                            .when(self.links_panel_open(), |el| el.bg(theme::divider()))
                             .hover(|s| s.bg(theme::divider()))
                             .child(icon(Icon::Link, px(18.)).text_color(theme::text_secondary()))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1469,7 +1453,7 @@ impl Wpui {
     /// the reply preview inside it, emoji on the left, attach on the right,
     /// and a round send button beside it.
     fn render_composer(&self, chat: &Jid, can_send: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let reply = self.replying.as_ref().filter(|r| &r.chat == chat);
+        let reply = self.composer_state.replying.as_ref().filter(|r| &r.chat == chat);
         let field_button = |id: &'static str, glyph: Icon, active: bool| {
             div()
                 .id(id)
@@ -1522,7 +1506,7 @@ impl Wpui {
                                 .hover(|s| s.bg(theme::search_bg()))
                                 .child(icon(Icon::X, px(16.)).text_color(theme::text_secondary()))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.replying = None;
+                                    this.composer_state.replying = None;
                                     cx.notify();
                                 })),
                         ),
@@ -1536,7 +1520,7 @@ impl Wpui {
                     .h(px(48.))
                     .px(px(6.))
                     .child(
-                        field_button("composer-emoji", Icon::Smile, self.composer_emoji)
+                        field_button("composer-emoji", Icon::Smile, self.composer_state.emoji_open)
                             .tooltip(tip("Emoji"))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_composer_emoji(window, cx))),
                     )
@@ -1575,7 +1559,7 @@ impl Wpui {
 
     /// Your GIFs or stickers, gathered from every chat, as a tappable grid.
     fn render_saved_media_grid(&self, cx: &mut Context<Self>) -> AnyElement {
-        let kind = if self.composer_tab == ComposerTab::Gifs { MediaKind::Gif } else { MediaKind::Sticker };
+        let kind = if self.composer_state.tab == ComposerTab::Gifs { MediaKind::Gif } else { MediaKind::Sticker };
         let items = self.session.store.saved_media(kind);
         if items.is_empty() {
             return div()
@@ -1662,7 +1646,7 @@ impl Wpui {
     fn render_emoji_grid(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat = self.selected.clone()?;
         let picker = self.reaction_picker.borrow().clone();
-        let typing = self.composer_emoji;
+        let typing = self.composer_state.emoji_open;
         let picker = match picker {
             Some(p) if matches!(p.mode, PickerMode::All | PickerMode::Customize) => Some(p),
             _ if typing => None,
@@ -1681,7 +1665,7 @@ impl Wpui {
             .border_b_1()
             .border_color(theme::divider())
             .when(typing, |el| {
-                let tab = self.composer_tab;
+                let tab = self.composer_state.tab;
                 let tab_button = |t: ComposerTab, label: &'static str| {
                     div()
                         .id(SharedString::from(format!("ctab-{label}")))
@@ -1694,7 +1678,7 @@ impl Wpui {
                         .when(tab != t, |el| el.text_color(theme::text_secondary()).hover(|s| s.bg(theme::overlay_soft())))
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.composer_tab = t;
+                            this.composer_state.tab = t;
                             this.fetch_saved_stickers(cx);
                             cx.notify();
                         }))
@@ -1794,7 +1778,7 @@ impl Wpui {
                 .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_reaction_picker(cx)))
                 .child(header)
-                .child(if typing && self.composer_tab != ComposerTab::Emoji {
+                .child(if typing && self.composer_state.tab != ComposerTab::Emoji {
                     self.render_saved_media_grid(cx)
                 } else {
                     div().id("emoji-grid").h(px(300.)).px_2().pb_2().overflow_y_scroll().children(sections).into_any_element()
@@ -1889,9 +1873,9 @@ impl Render for Wpui {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(|this, _: &Escape, _, cx| {
-                if this.replying.is_some() || this.composer_emoji {
-                    this.replying = None;
-                    this.composer_emoji = false;
+                if this.composer_state.replying.is_some() || this.composer_state.emoji_open {
+                    this.composer_state.replying = None;
+                    this.composer_state.emoji_open = false;
                     cx.notify();
                 }
             }))
@@ -1907,25 +1891,30 @@ impl Render for Wpui {
             Some(chat) => self.render_conversation(chat, cx).into_any_element(),
             None => self.render_empty_state().into_any_element(),
         };
-        let settings = self.settings_open.then(|| self.render_settings(cx));
         let sidebar: AnyElement = if self.sidebar_mode == SidebarMode::Chats {
             self.render_sidebar(cx).into_any_element()
         } else {
             self.render_picker(cx)
         };
         let panel = self
-            .group_panel
-            .as_ref()
+            .group_panel()
             .map(|p| self.render_group_panel(p, cx))
             .or_else(|| self.render_links_panel(cx));
-        let viewer = self.render_viewer(window, cx);
+        // At most one overlay: settings, palette, or viewer.
+        let overlay = if self.settings_open() {
+            Some(self.render_settings(cx))
+        } else if self.palette().is_some() {
+            self.render_palette(cx)
+        } else if self.viewer().is_some() {
+            self.render_viewer(window, cx)
+        } else {
+            None
+        };
         root.relative()
             .child(sidebar)
             .child(main)
             .children(panel)
-            .children(viewer)
-            .children(settings)
-            .children(self.render_palette(cx))
+            .children(overlay)
             .children(self.render_notice())
     }
 }
@@ -2079,8 +2068,9 @@ struct ReplyDraft {
     color: Rgba,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ComposerTab {
+    #[default]
     Emoji,
     Gifs,
     Stickers,

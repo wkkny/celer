@@ -6,6 +6,7 @@ use std::ops::Range;
 use gpui::{HighlightStyle, InteractiveText, StyledText, UnderlineStyle};
 
 use super::*;
+use super::SidePanel;
 use crate::domain::model::MessageId;
 
 /// A link preview as shown in a bubble.
@@ -107,9 +108,10 @@ struct SharedLink {
 
 impl Wpui {
     pub(super) fn toggle_links_panel(&mut self, cx: &mut Context<Self>) {
-        self.links_panel = !self.links_panel;
-        if self.links_panel {
-            self.group_panel = None;
+        if self.links_panel_open() {
+            self.side_panel = None;
+        } else {
+            self.side_panel = Some(SidePanel::Links);
         }
         cx.notify();
     }
@@ -143,7 +145,7 @@ impl Wpui {
     }
 
     pub(super) fn render_links_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.links_panel {
+        if !self.links_panel_open() {
             return None;
         }
         let chat = self.selected.as_ref().and_then(|j| self.session.store.get(j))?;
@@ -264,7 +266,9 @@ impl Wpui {
                                 .hover(|s| s.bg(theme::search_bg()))
                                 .child(icon(Icon::X, px(20.)).text_color(theme::text_secondary()))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.links_panel = false;
+                                    if matches!(this.side_panel, Some(SidePanel::Links)) {
+                                        this.side_panel = None;
+                                    }
                                     cx.notify();
                                 })),
                         )

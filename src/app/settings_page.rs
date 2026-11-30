@@ -50,12 +50,11 @@ fn measure() -> StorageUsage {
 
 impl Wpui {
     pub(super) fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open {
+        if self.settings_open() {
             self.close_settings(window, cx);
             return;
         }
-        self.settings_open = true;
-        self.palette = None;
+        self.set_overlay(Some(Overlay::Settings));
         self.editing_name = false;
         window.focus(&self.settings_focus, cx);
         self.refresh_storage(cx);
@@ -63,7 +62,10 @@ impl Wpui {
     }
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = false;
+        if !self.settings_open() {
+            return;
+        }
+        self.set_overlay(None);
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
