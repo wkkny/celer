@@ -48,7 +48,7 @@ impl Wpui {
             self.close_palette(window, cx);
             return;
         }
-        crate::fields::clear(&self.palette_input, window, cx);
+        crate::ui::fields::clear(&self.palette_input, window, cx);
         self.set_overlay(Some(Overlay::Palette(Palette { results: Vec::new(), selected: 0 })));
         self.refresh_palette(cx);
         window.focus(&self.palette_input.read(cx).focus_handle(cx), cx);
@@ -66,7 +66,7 @@ impl Wpui {
 
     /// Recomputes results for the current query.
     pub(super) fn refresh_palette(&mut self, cx: &mut Context<Self>) {
-        let query = crate::fields::value_trimmed(&self.palette_input, cx).to_lowercase();
+        let query = crate::ui::fields::value_trimmed(&self.palette_input, cx).to_lowercase();
         let digits: String = query.chars().filter(|c| c.is_ascii_digit()).collect();
         let mut results = Vec::new();
 
@@ -194,7 +194,7 @@ impl Wpui {
 
     pub(super) fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette()?;
-        let query = crate::fields::value(&self.palette_input, cx);
+        let query = crate::ui::fields::value(&self.palette_input, cx);
         let view = cx.entity().downgrade();
 
         // Section headings go where the kind of result changes.
@@ -351,7 +351,7 @@ impl Wpui {
                                         .min_w_0()
                                         .overflow_hidden()
                                         .text_base()
-                                        .child(crate::fields::line(&self.palette_input)),
+                                        .child(crate::ui::fields::line(&self.palette_input)),
                                 )
                                 .child(
                                     div()
@@ -392,7 +392,7 @@ impl Wpui {
                 RowData {
                     title: chat.map(|c| c.display_name()).unwrap_or_default().into(),
                     subtitle: last.map(|m| first_line(&m.text).into()),
-                    trailing: Some(if jid.is_group() { "Group".into() } else { last.map(|m| data::list_time(m.timestamp)).unwrap_or_default().into() }),
+                    trailing: Some(if jid.is_group() { "Group".into() } else { last.map(|m| text::list_time(m.timestamp)).unwrap_or_default().into() }),
                     initials: chat.map(|c| c.initials()).unwrap_or_default().into(),
                     color: chat.map(chat_color).unwrap_or(theme::accent()),
                     avatar: chat.and_then(|c| c.avatar.clone()),
@@ -426,7 +426,7 @@ impl Wpui {
                         None => chat_name,
                     }
                     .into()),
-                    trailing: Some(data::list_time(*timestamp).into()),
+                    trailing: Some(text::list_time(*timestamp).into()),
                     initials: c.map(|c| c.initials()).unwrap_or_default().into(),
                     color: c.map(chat_color).unwrap_or(theme::accent()),
                     avatar: c.and_then(|c| c.avatar.clone()),

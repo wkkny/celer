@@ -3,18 +3,12 @@
 
 extern crate gpui_kit as gpui;
 
-mod app;
+// Dependencies point inward: `ui` and the adapters (`wa`, `storage`) use the
+// pure `domain`; `domain` uses none of them. This file wires them together.
 mod domain;
+mod storage;
+mod ui;
 mod wa;
-mod data;
-mod emoji;
-mod icons;
-mod notify;
-mod fields;
-mod settings;
-mod theme;
-mod tooltip;
-mod video;
 
 use gpui::{App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
 
@@ -22,13 +16,13 @@ actions!(wpui, [Quit]);
 
 fn main() {
     gpui_kit::application()
-        .with_assets(icons::Assets)
+        .with_assets(ui::icons::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-k", app::OpenPalette, None),
-                KeyBinding::new("cmd-,", app::OpenSettings, None),
+                KeyBinding::new("cmd-k", ui::OpenPalette, None),
+                KeyBinding::new("cmd-,", ui::OpenSettings, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
 
@@ -45,7 +39,7 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| app::Wpui::new(window, cx)),
+                |window, cx| cx.new(|cx| ui::Wpui::new(window, cx)),
             )
             .unwrap();
             cx.activate(true);

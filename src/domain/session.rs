@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::data::Store;
+use crate::domain::store::Store;
 
 use super::ids::{Jid, MessageId, Reactor};
 use super::model::{Delivery, Media, MediaKind, Message, NameKind, Quote};
@@ -505,7 +505,7 @@ impl Session {
                 if !self.store.toggle_quick_reaction(&emoji) {
                     effects.push(Effect::Notice(format!(
                         "The quick bar holds 1 to {} emoji",
-                        crate::emoji::MAX_QUICK
+                        crate::domain::emoji::MAX_QUICK
                     )));
                 }
                 effects.push(Effect::Save);

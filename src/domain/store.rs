@@ -1,235 +1,45 @@
-//! Chat store: every chat and message WPUI has seen, persisted in SQLite.
-//!
-//! WhatsApp only sends chat history once, right after linking, so WPUI keeps
-//! its own copy in `~/Library/Application Support/wpui/chats.db`. An older
-//! `chats.json` is imported once on first launch after the switch.
+//! In-memory chat store: every chat and message WPUI has seen.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use chrono::{Datelike, Local, TimeZone};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::model::{
     Chat, Delivery, HistoryChat, Jid, Media, MediaKind, Message, MessageId, NameKind, Reaction,
     Reactor, WaMessage,
 };
-
-pub fn data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let dir = home.join("Library/Application Support/wpui");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-/// An id or name made safe to use as a file or folder name.
-pub fn safe_name(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
-}
-
-/// `~/Library/Application Support/wpui/media/<what>/<folder>/`, created on demand.
-fn media_folder(what: &str, folder: &str) -> PathBuf {
-    let dir = data_dir().join("media").join(what).join(safe_name(folder));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-/// A chat's media folder: `media/<what>/<chat>/`.
-pub fn media_dir(what: &str, chat: &Jid) -> PathBuf {
-    media_folder(what, chat.as_str())
-}
-
-/// Our copies of GIFs and stickers kept for re-sending: `media/files/saved/`.
-pub fn saved_media_dir() -> PathBuf {
-    media_folder("files", "saved")
-}
-
-/// A file-system-safe version of a message id.
-pub fn file_stem(id: &MessageId) -> String {
-    safe_name(id.as_str())
-}
-
-/// Where a message's downloaded media file lives.
-pub fn media_file_path(chat: &Jid, id: &MessageId, media: &Media) -> PathBuf {
-    let ext = media
-        .file_name
-        .as_deref()
-        .and_then(|n| n.rsplit_once('.').map(|(_, e)| e.to_lowercase()))
-        .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .or_else(|| media.mimetype.as_deref().and_then(ext_for_mime).map(str::to_string))
-        .unwrap_or_else(|| "bin".into());
-    media_dir("files", chat).join(format!("{}.{ext}", file_stem(id)))
-}
-
-/// How a file picked for sending goes out: photos and MP4s as media,
-/// everything else as a document.
-pub fn kind_for_path(path: &std::path::Path) -> MediaKind {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "webp" => MediaKind::Image,
-        "mp4" | "m4v" => MediaKind::Video,
-        _ => MediaKind::Document,
-    }
-}
-
-pub fn mime_for_path(path: &std::path::Path) -> String {
-    mime_guess::from_path(path).first_or_octet_stream().essence_str().to_string()
-}
-
-fn ext_for_mime(mime: &str) -> Option<&'static str> {
-    let mime = mime.split(';').next()?.trim();
-    let exts = mime_guess::get_mime_extensions_str(mime)?;
-    // Prefer the short forms WhatsApp and macOS expect over obscure aliases
-    // (mime_guess lists "jfif" before "jpg", "mp4a" for audio/mp4, etc.).
-    const PREFERRED: &[&str] = &[
-        "jpg", "png", "webp", "gif", "mp4", "3gp", "mov", "ogg", "mp3", "m4a", "aac", "pdf",
-    ];
-    for preferred in PREFERRED {
-        if exts.iter().any(|e| e == preferred) {
-            return Some(preferred);
-        }
-    }
-    exts.first().copied()
-}
-
-fn db_path() -> PathBuf {
-    data_dir().join("chats.db")
-}
-
-fn json_legacy_path() -> PathBuf {
-    data_dir().join("chats.json")
-}
-
-fn open_db_at(path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE IF NOT EXISTS meta (
-            key TEXT PRIMARY KEY NOT NULL,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS contacts (
-            jid TEXT PRIMARY KEY NOT NULL,
-            saved TEXT,
-            push TEXT
-        );
-        CREATE TABLE IF NOT EXISTS aliases (
-            lid TEXT PRIMARY KEY NOT NULL,
-            pn TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS chats (
-            jid TEXT PRIMARY KEY NOT NULL,
-            name TEXT,
-            push_name TEXT,
-            unread INTEGER NOT NULL DEFAULT 0,
-            avatar TEXT,
-            avatar_checked INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            chat_jid TEXT NOT NULL,
-            id TEXT NOT NULL,
-            timestamp INTEGER NOT NULL,
-            payload TEXT NOT NULL,
-            PRIMARY KEY (chat_jid, id),
-            FOREIGN KEY (chat_jid) REFERENCES chats(jid) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages(chat_jid, timestamp);
-        ",
-    )?;
-    Ok(conn)
-}
-
-fn path_to_text(path: Option<&Path>) -> Option<String> {
-    path.map(|p| p.to_string_lossy().into_owned())
-}
-
-fn text_to_path(text: Option<String>) -> Option<PathBuf> {
-    text.filter(|s| !s.is_empty()).map(PathBuf::from)
-}
-
-fn meta_get(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
-        .optional()
-}
-
-fn meta_set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES(?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value],
-    )?;
-    Ok(())
-}
-
-
-/// Byte ranges of the URLs in `text` (http(s)://… and www.…), without
-/// trailing punctuation that belongs to the sentence.
-pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
-    let mut finder = linkify::LinkFinder::new();
-    finder.kinds(&[linkify::LinkKind::Url, linkify::LinkKind::Email]);
-    // Match `www.` and bare domains the way WhatsApp does, not only http(s).
-    finder.url_must_have_scheme(false);
-    finder
-        .links(text)
-        .map(|link| link.start()..link.end())
-        .collect()
-}
-
-/// What to open for a detected link (`www.` / bare host get https; emails get mailto).
-pub fn link_target(url: &str) -> String {
-    let lower = url.to_ascii_lowercase();
-    if lower.contains('@') && !lower.contains("://") && !lower.starts_with("mailto:") {
-        format!("mailto:{url}")
-    } else if lower.starts_with("www.") || (!lower.contains("://") && !lower.starts_with("mailto:")) {
-        format!("https://{url}")
-    } else {
-        url.to_string()
-    }
-}
-
-/// `example.com` from a URL, for display.
-pub fn link_domain(url: &str) -> String {
-    let url = url.strip_prefix("mailto:").unwrap_or(url);
-    if url.contains('@') && !url.contains("://") {
-        return url.to_string();
-    }
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest).trim_start_matches("www.").to_string()
-}
+use crate::storage::now;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Store {
-    chats: HashMap<Jid, Chat>,
+    pub(crate) chats: HashMap<Jid, Chat>,
     /// Everyone we know a name for, chat or not (group members included).
     #[serde(default)]
-    contacts: HashMap<Jid, Contact>,
+    pub(crate) contacts: HashMap<Jid, Contact>,
     /// WhatsApp's private per-user ids (`…@lid`) → phone-number JIDs.
     #[serde(default)]
-    aliases: HashMap<Jid, Jid>,
+    pub(crate) aliases: HashMap<Jid, Jid>,
     /// Our own JIDs.
     #[serde(default)]
-    me: Vec<Jid>,
+    pub(crate) me: Vec<Jid>,
     /// Our own display name and profile picture.
     #[serde(default)]
-    me_name: Option<String>,
+    pub(crate) me_name: Option<String>,
     #[serde(default)]
-    me_avatar: Option<PathBuf>,
+    pub(crate) me_avatar: Option<PathBuf>,
     /// The emoji in the quick reaction bar, in order (empty: defaults).
     #[serde(default)]
-    quick_reactions: Vec<String>,
+    pub(crate) quick_reactions: Vec<String>,
     /// Change counters for the UI's caches; never saved. See `revision`.
     #[serde(skip)]
-    revs: Revisions,
+    pub(crate) revs: Revisions,
 }
 
 /// How many times parts of the store have changed. Bumped by every mutating
 /// method, so callers never have to remember to mark anything dirty.
 #[derive(Clone, Debug, Default)]
-struct Revisions {
+pub(crate) struct Revisions {
     /// Any change at all.
     any: u64,
     /// Per chat (canonical JID): its messages, unread count, typing, name, picture…
@@ -282,221 +92,6 @@ fn better_name(existing: Option<String>, other: Option<String>) -> Option<String
 }
 
 impl Store {
-    pub fn load() -> Self {
-        let mut store = if db_path().exists() {
-            Self::load_from(&db_path()).unwrap_or_else(|e| {
-                eprintln!("wpui: failed to read chats.db: {e}");
-                Self::default()
-            })
-        } else if let Some(legacy) = Self::load_json_legacy() {
-            // One-shot import from the old monolithic JSON file.
-            if let Err(e) = legacy.persist() {
-                eprintln!("wpui: failed to migrate chats.json → chats.db: {e}");
-            } else {
-                let bak = json_legacy_path().with_extension("json.bak");
-                let _ = std::fs::rename(json_legacy_path(), bak);
-            }
-            legacy
-        } else {
-            Self::default()
-        };
-        // Stores written before the contact book existed kept names on chats.
-        for chat in store.chats.values().filter(|c| !c.is_group()) {
-            let contact = store.contacts.entry(chat.jid.clone()).or_default();
-            if contact.saved.as_deref().is_none_or(|n| !is_real_name(n)) {
-                contact.saved = chat.name.clone().filter(|n| is_real_name(n));
-            }
-            if contact.push.as_deref().is_none_or(|n| !is_real_name(n)) {
-                contact.push = chat.push_name.clone().filter(|n| is_real_name(n));
-            }
-        }
-        store
-    }
-
-    fn load_json_legacy() -> Option<Self> {
-        let bytes = std::fs::read(json_legacy_path()).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
-    /// Loads a store from a SQLite file at `path` (tests use a temp dir).
-    fn load_from(path: &Path) -> rusqlite::Result<Self> {
-        let conn = open_db_at(path)?;
-        let mut store = Self::default();
-
-        if let Some(me) = meta_get(&conn, "me")? {
-            store.me = serde_json::from_str(&me).unwrap_or_default();
-        }
-        store.me_name = meta_get(&conn, "me_name")?;
-        store.me_avatar = text_to_path(meta_get(&conn, "me_avatar")?);
-        if let Some(quick) = meta_get(&conn, "quick_reactions")? {
-            store.quick_reactions = serde_json::from_str(&quick).unwrap_or_default();
-        }
-
-        {
-            let mut stmt = conn.prepare("SELECT jid, saved, push FROM contacts")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    Jid::new(r.get::<_, String>(0)?),
-                    Contact {
-                        saved: r.get(1)?,
-                        push: r.get(2)?,
-                    },
-                ))
-            })?;
-            for row in rows {
-                let (jid, contact) = row?;
-                store.contacts.insert(jid, contact);
-            }
-        }
-
-        {
-            let mut stmt = conn.prepare("SELECT lid, pn FROM aliases")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((Jid::new(r.get::<_, String>(0)?), Jid::new(r.get::<_, String>(1)?)))
-            })?;
-            for row in rows {
-                let (lid, pn) = row?;
-                store.aliases.insert(lid, pn);
-            }
-        }
-
-        {
-            let mut stmt = conn.prepare(
-                "SELECT jid, name, push_name, unread, avatar, avatar_checked FROM chats",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok(Chat {
-                    jid: Jid::new(r.get::<_, String>(0)?),
-                    name: r.get(1)?,
-                    push_name: r.get(2)?,
-                    unread: r.get::<_, i64>(3)? as usize,
-                    avatar: text_to_path(r.get(4)?),
-                    avatar_checked: r.get(5)?,
-                    messages: Vec::new(),
-                    typing: Vec::new(),
-                })
-            })?;
-            for row in rows {
-                let chat = row?;
-                store.chats.insert(chat.jid.clone(), chat);
-            }
-        }
-
-        {
-            let mut stmt = conn.prepare(
-                "SELECT chat_jid, payload FROM messages ORDER BY chat_jid, timestamp, id",
-            )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (chat_jid, payload) = row?;
-                let Ok(message) = serde_json::from_str::<Message>(&payload) else {
-                    continue;
-                };
-                if let Some(chat) = store.chats.get_mut(&Jid::new(chat_jid)) {
-                    chat.messages.push(message);
-                }
-            }
-        }
-
-        Ok(store)
-    }
-
-    /// Writes the whole store to `chats.db` in one transaction.
-    pub fn persist(&self) -> rusqlite::Result<()> {
-        self.persist_to(&db_path())
-    }
-
-    /// Writes the whole store to a SQLite file at `path` (tests use a temp dir).
-    fn persist_to(&self, path: &Path) -> rusqlite::Result<()> {
-        let mut conn = open_db_at(path)?;
-        let tx = conn.transaction()?;
-
-        tx.execute_batch(
-            "
-            DELETE FROM messages;
-            DELETE FROM chats;
-            DELETE FROM contacts;
-            DELETE FROM aliases;
-            DELETE FROM meta;
-            ",
-        )?;
-
-        meta_set(&tx, "me", &serde_json::to_string(&self.me).unwrap_or_else(|_| "[]".into()))?;
-        if let Some(name) = &self.me_name {
-            meta_set(&tx, "me_name", name)?;
-        }
-        if let Some(path) = path_to_text(self.me_avatar.as_deref()) {
-            meta_set(&tx, "me_avatar", &path)?;
-        }
-        meta_set(
-            &tx,
-            "quick_reactions",
-            &serde_json::to_string(&self.quick_reactions).unwrap_or_else(|_| "[]".into()),
-        )?;
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO contacts(jid, saved, push) VALUES(?1, ?2, ?3)",
-            )?;
-            for (jid, contact) in &self.contacts {
-                stmt.execute(params![jid.as_str(), contact.saved, contact.push])?;
-            }
-        }
-
-        {
-            let mut stmt = tx.prepare("INSERT INTO aliases(lid, pn) VALUES(?1, ?2)")?;
-            for (lid, pn) in &self.aliases {
-                stmt.execute(params![lid.as_str(), pn.as_str()])?;
-            }
-        }
-
-        {
-            let mut chat_stmt = tx.prepare(
-                "INSERT INTO chats(jid, name, push_name, unread, avatar, avatar_checked)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            let mut msg_stmt = tx.prepare(
-                "INSERT INTO messages(chat_jid, id, timestamp, payload)
-                 VALUES(?1, ?2, ?3, ?4)",
-            )?;
-            for chat in self.chats.values() {
-                chat_stmt.execute(params![
-                    chat.jid.as_str(),
-                    chat.name,
-                    chat.push_name,
-                    chat.unread as i64,
-                    path_to_text(chat.avatar.as_deref()),
-                    chat.avatar_checked,
-                ])?;
-                for message in &chat.messages {
-                    let payload = serde_json::to_string(message).unwrap_or_else(|_| "{}".into());
-                    msg_stmt.execute(params![
-                        chat.jid.as_str(),
-                        message.id.as_str(),
-                        message.timestamp,
-                        payload,
-                    ])?;
-                }
-            }
-        }
-
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn clear() {
-        for suffix in ["", "-wal", "-shm"] {
-            let mut path = db_path();
-            if !suffix.is_empty() {
-                let name = format!("{}{suffix}", path.file_name().and_then(|n| n.to_str()).unwrap_or("chats.db"));
-                path.set_file_name(name);
-            }
-            let _ = std::fs::remove_file(path);
-        }
-        let _ = std::fs::remove_file(json_legacy_path());
-        let _ = std::fs::remove_file(json_legacy_path().with_extension("json.bak"));
-    }
-
     pub fn get(&self, jid: &Jid) -> Option<&Chat> {
         self.chats.get(jid)
     }
@@ -767,7 +362,7 @@ impl Store {
 
     pub fn quick_reactions(&self) -> Vec<String> {
         if self.quick_reactions.is_empty() {
-            crate::emoji::DEFAULT_QUICK.iter().map(|e| e.to_string()).collect()
+            crate::domain::emoji::DEFAULT_QUICK.iter().map(|e| e.to_string()).collect()
         } else {
             self.quick_reactions.clone()
         }
@@ -782,7 +377,7 @@ impl Store {
                 return false;
             }
             quick.remove(pos);
-        } else if quick.len() >= crate::emoji::MAX_QUICK {
+        } else if quick.len() >= crate::domain::emoji::MAX_QUICK {
             return false;
         } else {
             quick.push(emoji.to_string());
@@ -1120,55 +715,11 @@ fn rank(d: Delivery) -> u8 {
     }
 }
 
-// ------------------------------------------------------------------- time
-
-pub fn now() -> i64 {
-    Local::now().timestamp()
-}
-
-/// "14:05", "Yesterday", "Monday" or "12/03/2026", like the chat list in WhatsApp.
-pub fn list_time(ts: i64) -> String {
-    let Some(t) = Local.timestamp_opt(ts, 0).single() else { return String::new() };
-    let today = Local::now().date_naive();
-    let days = (today - t.date_naive()).num_days();
-    match days {
-        0 => t.format("%H:%M").to_string(),
-        1 => "Yesterday".into(),
-        2..=6 => t.format("%A").to_string(),
-        _ => t.format("%d/%m/%Y").to_string(),
-    }
-}
-
-pub fn bubble_time(ts: i64) -> String {
-    Local
-        .timestamp_opt(ts, 0)
-        .single()
-        .map(|t| t.format("%H:%M").to_string())
-        .unwrap_or_default()
-}
-
-/// Label for the date chip above a day's messages.
-pub fn day_label(ts: i64) -> String {
-    let Some(t) = Local.timestamp_opt(ts, 0).single() else { return String::new() };
-    let today = Local::now().date_naive();
-    match (today - t.date_naive()).num_days() {
-        0 => "TODAY".into(),
-        1 => "YESTERDAY".into(),
-        2..=6 => t.format("%A").to_string().to_uppercase(),
-        _ if t.year() == today.year() => t.format("%-d %B").to_string(),
-        _ => t.format("%-d %B %Y").to_string(),
-    }
-}
-
-pub fn same_day(a: i64, b: i64) -> bool {
-    let day = |ts| Local.timestamp_opt(ts, 0).single().map(|t| t.date_naive());
-    day(a) == day(b)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::model::{LinkPreview, MediaSource, Quote};
+    use crate::domain::model::{MediaSource, Quote};
     use std::path::PathBuf;
 
     fn jid(s: &str) -> Jid {
@@ -1257,38 +808,6 @@ mod tests {
     // --- helpers ---
 
     #[test]
-    fn file_stem_sanitizes() {
-        assert_eq!(file_stem(&mid("123@s.whatsapp.net")), "123_s_whatsapp_net");
-        assert_eq!(file_stem(&mid("ab-cd")), "ab_cd");
-    }
-
-    #[test]
-    fn kind_and_mime_for_path() {
-        assert_eq!(kind_for_path(Path::new("a.jpg")), MediaKind::Image);
-        assert_eq!(kind_for_path(Path::new("a.JPEG")), MediaKind::Image);
-        assert_eq!(kind_for_path(Path::new("a.mp4")), MediaKind::Video);
-        assert_eq!(kind_for_path(Path::new("a.m4v")), MediaKind::Video);
-        assert_eq!(kind_for_path(Path::new("a.pdf")), MediaKind::Document);
-        assert_eq!(mime_for_path(Path::new("x.png")), "image/png");
-        assert_eq!(mime_for_path(Path::new("x.mp4")), "video/mp4");
-    }
-
-    #[test]
-    fn find_links_and_targets() {
-        let text = "see https://example.com/x and www.foo.org plus a@b.co";
-        let links = find_links(text);
-        assert!(links.len() >= 2);
-        let urls: Vec<&str> = links.iter().map(|r| &text[r.clone()]).collect();
-        assert!(urls.iter().any(|u| u.contains("example.com")));
-        assert_eq!(link_target("www.foo.org"), "https://www.foo.org");
-        assert_eq!(link_target("https://ok"), "https://ok");
-        assert_eq!(link_target("a@b.co"), "mailto:a@b.co");
-        assert_eq!(link_domain("https://www.example.com/path?q=1"), "example.com");
-        assert_eq!(link_domain("mailto:a@b.co"), "a@b.co");
-        assert_eq!(link_domain("a@b.co"), "a@b.co");
-    }
-
-    #[test]
     fn is_real_name_rejects_masks_and_numbers() {
         assert!(is_real_name("Alice"));
         assert!(!is_real_name(""));
@@ -1334,19 +853,6 @@ mod tests {
         let g = chat("120363@g.us");
         assert!(g.is_group());
         assert_eq!(g.display_name(), "Group");
-    }
-
-    #[test]
-    fn same_day_and_bubble_time_shape() {
-        let t = Local::now().timestamp();
-        // Mid-day-ish offset avoids a midnight edge for +60s.
-        let base = t - (t.rem_euclid(86_400)) + 12 * 3600;
-        assert!(same_day(base, base));
-        assert!(same_day(base, base + 60));
-        assert!(!same_day(base, base + 2 * 86_400));
-        let bubble = bubble_time(base);
-        assert_eq!(bubble.len(), 5);
-        assert_eq!(bubble.chars().nth(2), Some(':'));
     }
 
     // --- Store: live / history ---
@@ -1573,12 +1079,12 @@ mod tests {
     fn toggle_quick_reaction_bounds() {
         let mut store = Store::default();
         let defaults = store.quick_reactions();
-        assert_eq!(defaults.len(), crate::emoji::DEFAULT_QUICK.len());
+        assert_eq!(defaults.len(), crate::domain::emoji::DEFAULT_QUICK.len());
 
         assert!(store.toggle_quick_reaction("🎉"));
         assert!(store.quick_reactions().contains(&"🎉".into()));
         // Fill to MAX_QUICK then refuse.
-        while store.quick_reactions().len() < crate::emoji::MAX_QUICK {
+        while store.quick_reactions().len() < crate::domain::emoji::MAX_QUICK {
             let next = format!("e{}", store.quick_reactions().len());
             assert!(store.toggle_quick_reaction(&next));
         }
@@ -1677,86 +1183,6 @@ mod tests {
     }
 
     // --- SQLite round-trip ---
-
-    #[test]
-    fn sqlite_round_trip_preserves_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chats.db");
-
-        let mut store = Store::default();
-        store.set_me(vec![jid("15550000000@s.whatsapp.net"), jid("me@lid")]);
-        store.set_profile("Me Name".into(), Some(PathBuf::from("/tmp/fake-avatar.jpg")));
-        store.add_aliases(vec![(jid("friend@lid"), jid("15551112222@s.whatsapp.net"))]);
-        store.set_names(
-            NameKind::Saved,
-            vec![(jid("15551112222@s.whatsapp.net"), "Friend".into())],
-        );
-        store.toggle_quick_reaction("🎉");
-
-        let chat_id = jid("15551112222@s.whatsapp.net");
-        let mut m = msg("m1", "hello", 100, false);
-        m.sender_jid = Some(jid("15551112222@s.whatsapp.net"));
-        m.sender_name = Some("Friend".into());
-        m.media = Some(media(MediaKind::Image));
-        m.quote = Some(Quote {
-            id: mid("old"),
-            sender_jid: Some(jid("15550000000@s.whatsapp.net")),
-            text: "earlier".into(),
-        });
-        m.reactions = vec![Reaction { sender: Reactor::Me, emoji: "👍".into() }];
-        m.link = Some(LinkPreview {
-            url: "https://example.com".into(),
-            title: Some("Ex".into()),
-            description: Some("desc".into()),
-            thumbnail: None,
-        });
-        store.add_local(&chat_id, m);
-
-        let mut edited = msg("m2", "was", 200, true);
-        edited.edited = true;
-        edited.delivery = Delivery::Read;
-        store.add_local(&chat_id, edited);
-
-        let mut deleted = msg("m3", "", 300, false);
-        deleted.deleted = true;
-        store.add_local(&chat_id, deleted);
-
-        let group = jid("120363@g.us");
-        store.add_local(&group, msg("g1", "hi group", 150, false));
-        store.get_mut(&group).unwrap().name = Some("Crew".into());
-        store.get_mut(&group).unwrap().unread = 4;
-
-        store.persist_to(&path).unwrap();
-        let loaded = Store::load_from(&path).unwrap();
-
-        assert_eq!(loaded.me, store.me);
-        assert_eq!(loaded.me_name, store.me_name);
-        assert_eq!(loaded.me_avatar, store.me_avatar);
-        assert_eq!(loaded.quick_reactions, store.quick_reactions);
-        assert_eq!(loaded.aliases, store.aliases);
-        assert_eq!(
-            serde_json::to_value(&loaded.contacts).unwrap(),
-            serde_json::to_value(&store.contacts).unwrap()
-        );
-        assert_eq!(loaded.chats.len(), store.chats.len());
-        for (id, chat) in &store.chats {
-            let got = loaded.get(id).unwrap();
-            assert_eq!(got.name, chat.name);
-            assert_eq!(got.push_name, chat.push_name);
-            assert_eq!(got.unread, chat.unread);
-            assert_eq!(got.messages.len(), chat.messages.len());
-            for (a, b) in got.messages.iter().zip(chat.messages.iter()) {
-                assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap());
-            }
-        }
-        // Ephemeral typing must not persist.
-        assert!(loaded.get(&chat_id).unwrap().typing.is_empty());
-        // Revision counters are #[serde(skip)] and start fresh after load.
-        assert_eq!(loaded.revision(), 0);
-        assert_eq!(loaded.shared_revision(), 0);
-        assert_eq!(loaded.avatar_revision(), 0);
-        assert_eq!(loaded.chat_revision(&chat_id), 0);
-    }
 
     // --- revision counters ---
 

@@ -21,7 +21,7 @@ macro_rules! icons {
         fn embedded(path: &str) -> Option<&'static [u8]> {
             match path {
                 $(concat!("icons/", $file, ".svg") => {
-                    Some(include_bytes!(concat!("../assets/icons/", $file, ".svg")))
+                    Some(include_bytes!(concat!("../../assets/icons/", $file, ".svg")))
                 })*
                 _ => None,
             }

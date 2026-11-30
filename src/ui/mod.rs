@@ -13,6 +13,14 @@ use gpui::{
     WeakEntity, Window, div, img, list, prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 
+pub(crate) mod fields;
+pub(crate) mod icons;
+pub(crate) mod notify;
+pub(crate) mod settings;
+pub(crate) mod theme;
+pub(crate) mod tooltip;
+pub(crate) mod video;
+
 mod layers;
 mod links;
 mod palette;
@@ -28,18 +36,19 @@ use links::{PreviewRow, preview_card, rich_text};
 use layers::{ComposerState, Overlay, SidePanel};
 use panels::SidebarMode;
 
-use crate::data::{self, Store};
+use crate::domain::store::Store;
+use crate::domain::text;
+use crate::storage::paths;
+use crate::storage;
 use crate::domain::session::{
     Connection, ConversationRevision, Ctx, Effect, Intent, Link, NotifyPrefs, OutgoingFile, Session, SyncProgress,
 };
 use crate::domain::model::{Chat, Delivery, Jid, Media, MediaKind, MessageId, Reactor};
-use crate::icons::{Icon, icon};
-use crate::fields::{self, area, line};
-use crate::tooltip::{tip, tip_detail, tip_key};
-use crate::video::VideoPlayer;
+use icons::{Icon, icon};
+use fields::{area, line};
+use tooltip::{tip, tip_detail, tip_key};
+use video::VideoPlayer;
 use gpui_kit::component::input::{Escape, InputEvent as FieldEvent, InputState, TextareaState};
-use crate::theme;
-use crate::notify;
 use crate::wa::{self, QuoteTarget, WaCommand, WaEvent, WaHandle};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +85,7 @@ pub struct Wpui {
     /// The message whose reaction picker is open (shared with row rendering).
     reaction_picker: Rc<RefCell<Option<Picker>>>,
     sidebar_mode: SidebarMode,
-    settings: crate::settings::Settings,
+    settings: crate::ui::settings::Settings,
     /// The name on the Settings page is being edited.
     editing_name: bool,
     settings_tab: SettingsTab,
@@ -232,7 +241,7 @@ impl Wpui {
         // the chat list (with a "Connecting…" banner) rather than a blank QR page.
         let link = if wa::session_path().exists() { Link::Linked } else { Link::Starting };
 
-        let settings = crate::settings::Settings::load();
+        let settings = crate::ui::settings::Settings::load();
 
         Self {
             session: Session::new(store, link, notify_prefs(&settings)),
@@ -294,7 +303,7 @@ impl Wpui {
         Ctx {
             selected: self.selected.clone(),
             focused: cx.active_window().is_some(),
-            now: data::now(),
+            now: storage::now(),
             at: Instant::now(),
         }
     }
@@ -539,7 +548,7 @@ impl Wpui {
             id: id.clone(),
             kind: media.kind,
             source,
-            dest: data::media_file_path(chat, id, media),
+            dest: paths::media_file_path(chat, id, media),
         });
         true
     }
@@ -824,12 +833,12 @@ impl Wpui {
         if !self.previews_requested.insert((chat.clone(), id.clone())) {
             return;
         }
-        let dest = data::media_dir("thumbs", &chat).join(format!("{}-frame.jpg", data::file_stem(&id)));
+        let dest = paths::media_dir("thumbs", &chat).join(format!("{}-frame.jpg", paths::file_stem(&id)));
         cx.spawn(async move |this, cx| {
             let made = cx
                 .background_executor()
                 .spawn(async move {
-                    let jpeg = crate::video::first_frame_jpeg(&file)?;
+                    let jpeg = crate::ui::video::first_frame_jpeg(&file)?;
                     std::fs::write(&dest, jpeg).ok()?;
                     Some(dest)
                 })
@@ -1695,7 +1704,7 @@ impl Wpui {
             .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child(if typing {
                 String::new()
             } else if customizing {
-                format!("Pick your quick reactions ({}/{})", quick.len(), crate::emoji::MAX_QUICK)
+                format!("Pick your quick reactions ({}/{})", quick.len(), crate::domain::emoji::MAX_QUICK)
             } else {
                 "React with any emoji".to_string()
             }))
@@ -1727,7 +1736,7 @@ impl Wpui {
                     .child(icon(Icon::X, px(16.)).text_color(theme::text_secondary()))
                     .on_click(cx.listener(|this, _, _, cx| this.close_reaction_picker(cx))),
             );
-        let sections = crate::emoji::categories().iter().map(|(name, emojis)| {
+        let sections = crate::domain::emoji::categories().iter().map(|(name, emojis)| {
             div()
                 .flex()
                 .flex_col()
@@ -1923,14 +1932,14 @@ impl Render for Wpui {
 
 /// What we tell the session about a file we're about to send.
 fn outgoing_file(path: std::path::PathBuf) -> OutgoingFile {
-    let kind = data::kind_for_path(&path);
+    let kind = paths::kind_for_path(&path);
     let (width, height) = match kind {
         MediaKind::Image => image::image_dimensions(&path).map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None)),
         _ => (None, None),
     };
     OutgoingFile {
         kind,
-        mimetype: data::mime_for_path(&path),
+        mimetype: paths::mime_for_path(&path),
         file_name: path.file_name().and_then(|n| n.to_str()).map(str::to_string),
         file_length: std::fs::metadata(&path).ok().map(|m| m.len()),
         width,
@@ -1939,7 +1948,7 @@ fn outgoing_file(path: std::path::PathBuf) -> OutgoingFile {
     }
 }
 
-fn notify_prefs(settings: &crate::settings::Settings) -> NotifyPrefs {
+fn notify_prefs(settings: &crate::ui::settings::Settings) -> NotifyPrefs {
     NotifyPrefs {
         enabled: settings.notifications,
         preview: settings.notification_preview,
@@ -2182,7 +2191,7 @@ impl ChatRow {
             jid: chat.jid.clone(),
             name: chat.display_name().into(),
             preview: preview.into(),
-            time: last.map(|m| data::list_time(m.timestamp)).unwrap_or_default().into(),
+            time: last.map(|m| text::list_time(m.timestamp)).unwrap_or_default().into(),
             unread: chat.unread,
             typing: store.typing_label(chat).map(SharedString::from),
             last_delivery: last.filter(|m| m.from_me).map(|m| m.delivery),
@@ -2404,15 +2413,15 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
     let mut rows = Vec::with_capacity(chat.messages.len() + 16);
     for (i, m) in chat.messages.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| &chat.messages[p]);
-        let new_day = prev.is_none_or(|p| !data::same_day(p.timestamp, m.timestamp));
+        let new_day = prev.is_none_or(|p| !text::same_day(p.timestamp, m.timestamp));
         if new_day {
-            rows.push(MessageRow::Date(data::day_label(m.timestamp).into()));
+            rows.push(MessageRow::Date(text::day_label(m.timestamp).into()));
         }
         let first_in_group =
             new_day || prev.is_none_or(|p| p.from_me != m.from_me || p.sender_jid != m.sender_jid);
         let next = chat.messages.get(i + 1);
         let last_in_group = next.is_none_or(|n| {
-            n.from_me != m.from_me || n.sender_jid != m.sender_jid || !data::same_day(n.timestamp, m.timestamp)
+            n.from_me != m.from_me || n.sender_jid != m.sender_jid || !text::same_day(n.timestamp, m.timestamp)
         });
         let sender = (is_group && !m.from_me && first_in_group)
             .then(|| {
@@ -2469,7 +2478,7 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
         rows.push(MessageRow::Bubble {
             id: m.id.clone(),
             text: m.text.clone().into(),
-            time: data::bubble_time(m.timestamp).into(),
+            time: text::bubble_time(m.timestamp).into(),
             from_me: m.from_me,
             delivery: m.delivery,
             sender,
@@ -2478,10 +2487,10 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
             media,
             quote,
             reactions,
-            links: data::find_links(&m.text),
+            links: text::find_links(&m.text),
             deleted: m.deleted,
             edited: m.edited,
-            can_revoke: m.from_me && data::now() - m.timestamp < 60 * 60 * 60,
+            can_revoke: m.from_me && storage::now() - m.timestamp < 60 * 60 * 60,
             preview: m.link.as_ref().map(PreviewRow::new),
         });
     }
@@ -2715,7 +2724,7 @@ fn message_row_inner(
                                             .min_w_0()
                                             .text_sm()
                                             .text_color(fg)
-                                            .child(rich_text(id, &caption, &data::find_links(&caption), from_me)),
+                                            .child(rich_text(id, &caption, &text::find_links(&caption), from_me)),
                                     )
                                     .child(bubble_meta(time, *edited, from_me, *delivery, false).ml_auto()),
                             )
@@ -2742,7 +2751,7 @@ fn message_row_inner(
                                 .pt_1()
                                 .text_sm()
                                 .text_color(fg)
-                                .child(rich_text(id, &caption, &data::find_links(&caption), from_me)),
+                                .child(rich_text(id, &caption, &text::find_links(&caption), from_me)),
                         )
                     })
                     .child(

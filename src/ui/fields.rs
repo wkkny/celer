@@ -3,7 +3,7 @@
 use gpui::{App, Entity, Styled, Window};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 
-use crate::theme;
+use crate::ui::theme;
 
 pub fn line(state: &Entity<InputState>) -> Input {
     // Force WPUI foreground: kit Input defaults to ActiveTheme, which can stay

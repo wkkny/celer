@@ -22,10 +22,10 @@ pub(super) struct PreviewRow {
 impl PreviewRow {
     pub fn new(p: &crate::domain::model::LinkPreview) -> Self {
         Self {
-            url: data::link_target(&p.url).into(),
+            url: text::link_target(&p.url).into(),
             title: p.title.clone().map(Into::into),
             description: p.description.clone().map(Into::into),
-            domain: data::link_domain(&p.url).into(),
+            domain: text::link_domain(&p.url).into(),
             thumbnail: p.thumbnail.clone().filter(|t| t.exists()),
         }
     }
@@ -46,7 +46,7 @@ pub(super) fn rich_text(id: &MessageId, text: &SharedString, links: &[Range<usiz
         underline: Some(UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
         ..Default::default()
     };
-    let targets: Vec<String> = links.iter().map(|r| data::link_target(&text[r.clone()])).collect();
+    let targets: Vec<String> = links.iter().map(|r| text::link_target(&text[r.clone()])).collect();
     InteractiveText::new(
         SharedString::from(format!("text-{id}")),
         StyledText::new(text.clone()).with_highlights(links.iter().map(|r| (r.clone(), style))),
@@ -119,7 +119,7 @@ impl Wpui {
     fn shared_links(&self, chat: &Chat) -> Vec<SharedLink> {
         let mut out = Vec::new();
         for m in chat.messages.iter().rev() {
-            let ranges = data::find_links(&m.text);
+            let ranges = text::find_links(&m.text);
             if ranges.is_empty() {
                 continue;
             }
@@ -134,10 +134,10 @@ impl Wpui {
                 let raw = &m.text[r];
                 let title = m.link.as_ref().filter(|l| l.url == raw).and_then(|l| l.title.clone());
                 out.push(SharedLink {
-                    url: data::link_target(raw),
+                    url: text::link_target(raw),
                     title,
                     who: who.clone(),
-                    when: data::list_time(m.timestamp),
+                    when: text::list_time(m.timestamp),
                 });
             }
         }
@@ -201,7 +201,7 @@ impl Wpui {
                                         div()
                                             .truncate()
                                             .text_sm()
-                                            .child(l.title.clone().unwrap_or_else(|| data::link_domain(&l.url))),
+                                            .child(l.title.clone().unwrap_or_else(|| text::link_domain(&l.url))),
                                     )
                                     .child(div().truncate().text_xs().text_color(theme::link()).child(l.url.clone()))
                                     .child(

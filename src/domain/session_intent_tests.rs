@@ -7,7 +7,7 @@ use crate::domain::model::{
     Delivery, Media, MediaKind, Message, Quote, Reactor, WaMessage,
 };
 use crate::domain::protocol::QuoteTarget;
-use crate::emoji::{DEFAULT_QUICK, MAX_QUICK};
+use crate::domain::emoji::{DEFAULT_QUICK, MAX_QUICK};
 
 use super::*;
 

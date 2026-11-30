@@ -1,7 +1,7 @@
 //! Settings: account, notifications, storage and appearance.
 
 use super::*;
-use crate::settings::{Settings, TextSize};
+use crate::ui::settings::{Settings, TextSize};
 use gpui_kit::component::input::Escape;
 use gpui_kit::component::switch::Switch;
 
@@ -31,7 +31,7 @@ fn dir_size(path: &std::path::Path) -> u64 {
 }
 
 fn measure() -> StorageUsage {
-    let root = data::data_dir();
+    let root = paths::data_dir();
     let session = ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"]
         .iter()
         .map(|f| std::fs::metadata(root.join(f)).map(|m| m.len()).unwrap_or(0))
@@ -97,7 +97,7 @@ impl Wpui {
 
     fn edit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.session.store.profile().0.unwrap_or_default();
-        crate::fields::set_value(&self.name_input, name, window, cx);
+        crate::ui::fields::set_value(&self.name_input, name, window, cx);
         self.editing_name = true;
         window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -127,7 +127,7 @@ impl Wpui {
                     return;
                 }
                 // A fresh name each time: GPUI caches images by path.
-                let dir = data::data_dir();
+                let dir = paths::data_dir();
                 if let Ok(entries) = std::fs::read_dir(&dir) {
                     for e in entries.flatten() {
                         if e.file_name().to_string_lossy().starts_with("wallpaper-") {
@@ -135,7 +135,7 @@ impl Wpui {
                         }
                     }
                 }
-                let dest = dir.join(format!("wallpaper-{}.{ext}", data::now()));
+                let dest = dir.join(format!("wallpaper-{}.{ext}", storage::now()));
                 match std::fs::copy(&src, &dest) {
                     Ok(_) => this.change_settings(cx, |s| s.wallpaper_image = Some(dest)),
                     Err(e) => this.show_notice(format!("Couldn't use that image: {e}"), cx),
@@ -153,7 +153,7 @@ impl Wpui {
     }
 
     pub(super) fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = crate::fields::value_trimmed(&self.name_input, cx);
+        let name = crate::ui::fields::value_trimmed(&self.name_input, cx);
         if name.is_empty() {
             self.show_notice("Your name can't be empty", cx);
             return;
@@ -166,7 +166,7 @@ impl Wpui {
     }
 
     fn clear_media(&mut self, cx: &mut Context<Self>) {
-        let _ = std::fs::remove_dir_all(data::data_dir().join("media").join("files"));
+        let _ = std::fs::remove_dir_all(paths::data_dir().join("media").join("files"));
         self.session.store.forget_downloads();
         self.conversation = None;
         self.schedule_save(cx);
@@ -175,7 +175,7 @@ impl Wpui {
     }
 
     fn clear_avatars(&mut self, cx: &mut Context<Self>) {
-        let _ = std::fs::remove_dir_all(data::data_dir().join("avatars"));
+        let _ = std::fs::remove_dir_all(paths::data_dir().join("avatars"));
         self.session.store.forget_avatars();
         self.session.reset_avatar_requests();
         self.schedule_save(cx);
@@ -229,7 +229,7 @@ impl Wpui {
                                             .bg(theme::page_bg())
                                             .border_1()
                                             .border_color(theme::accent())
-                                            .child(crate::fields::line(&self.name_input)),
+                                            .child(crate::ui::fields::line(&self.name_input)),
                                     )
                                     .child(
                                         icon_button("save-name", Icon::Check, theme::accent_dark())

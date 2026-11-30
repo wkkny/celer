@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::data;
-use crate::theme;
+use crate::storage::paths;
+use crate::ui::theme;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextSize {
@@ -87,7 +87,7 @@ impl Default for Settings {
 
 impl Settings {
     fn path() -> std::path::PathBuf {
-        data::data_dir().join("settings.json")
+        paths::data_dir().join("settings.json")
     }
 
     pub fn load() -> Self {
