@@ -1811,16 +1811,13 @@ impl Wpui {
 
     fn render_conversation(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let typing = self.store.typing_label(chat);
-        let status: SharedString = if let Some(label) = &typing {
-            label.clone().into()
-        } else if chat.is_group() {
+        let status: SharedString = if chat.is_group() {
             "Group".into()
         } else if chat.jid.ends_with("@s.whatsapp.net") {
             format!("+{}", chat.jid.split('@').next().unwrap_or_default()).into()
         } else {
             SharedString::default()
         };
-        let is_typing = typing.is_some();
         let can_send = !fields::area_value_trimmed(&self.composer, cx).is_empty();
         let messages: AnyElement = match &self.conversation {
             Some(conversation) => {
@@ -1884,11 +1881,7 @@ impl Wpui {
                                 div()
                                     .text_xs()
                                     .truncate()
-                                    .text_color(if is_typing {
-                                        theme::accent()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
+                                    .text_color(theme::text_secondary())
                                     .child(status),
                             ),
                     )
@@ -1918,7 +1911,10 @@ impl Wpui {
                         this.send_files(paths.paths().to_vec(), window, cx);
                     }))
                     .relative()
-                    .child(messages)
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(messages))
+                    .children(typing.map(typing_bubble))
                     .children(self.render_emoji_grid(cx)),
             )
             .child(self.render_composer(&chat.jid, can_send, cx))
@@ -2455,7 +2451,7 @@ fn initials_avatar(initials: &str, color: Rgba, size: f32) -> AnyElement {
 }
 
 /// Delivery state as WhatsApp shows it: clock, one tick, two ticks, two blue ticks.
-fn ticks(delivery: Delivery, on_image: bool) -> impl IntoElement {
+fn ticks(delivery: Delivery, on_image: bool, size: f32) -> impl IntoElement {
     let grey = if on_image { rgb(0xffffff) } else { rgb(0x8696a0) };
     let (glyph, color) = match delivery {
         Delivery::Pending => (Icon::Clock, grey),
@@ -2464,8 +2460,26 @@ fn ticks(delivery: Delivery, on_image: bool) -> impl IntoElement {
         Delivery::Read => (Icon::CheckCheck, theme::tick_read()),
         Delivery::Failed => (Icon::Alert, theme::danger()),
     };
-    let size = if matches!(delivery, Delivery::Pending | Delivery::Failed) { 13. } else { 16. };
+    let size = if matches!(delivery, Delivery::Pending | Delivery::Failed) { size - 3. } else { size };
     icon(glyph, px(size)).text_color(color)
+}
+
+/// Time, "edited" and our ticks, small, in a bubble's bottom-right corner.
+/// Over a photo or sticker it sits on a dark pill so it stays readable.
+fn bubble_meta(time: &SharedString, edited: bool, from_me: bool, delivery: Delivery, over_image: bool) -> gpui::Div {
+    let color = if from_me || over_image { rgba(0xffffff_cc) } else { theme::text_secondary() };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(3.))
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .text_color(color)
+        .when(edited, |el| el.child(div().italic().child("edited")))
+        .child(time.clone())
+        .when(from_me, |el| el.child(ticks(delivery, true, 14.)))
+        .when(over_image, |el| el.px(px(6.)).py(px(2.)).rounded_full().bg(rgba(0x0000_0073)))
 }
 
 fn open_path(path: impl AsRef<std::ffi::OsStr>) {
@@ -2691,6 +2705,9 @@ struct SenderLabel {
     name: SharedString,
     phone: Option<SharedString>,
     color: Rgba,
+    /// Shown beside the first bubble of their run.
+    initials: SharedString,
+    avatar: Option<PathBuf>,
 }
 
 /// Each group member keeps one colour, like on the phone.
@@ -2833,6 +2850,9 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(String, String)>, store: &St
                 };
                 SenderLabel {
                     color: sender_color(&sender.key),
+                    initials: name_initials(&sender.name).into(),
+                    // Members we also have a 1:1 chat with have a cached picture.
+                    avatar: store.get(&sender.key).and_then(|c| c.avatar.clone()),
                     name: sender.name.into(),
                     phone: sender.phone.map(Into::into),
                 }
@@ -2895,7 +2915,56 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(String, String)>, store: &St
     rows
 }
 
+/// Size of a group member's picture beside their messages.
+const SENDER_AVATAR: f32 = 28.;
+
 fn message_row(
+    row: &MessageRow,
+    chat: &SharedString,
+    view: &WeakEntity<Wpui>,
+    picker: Option<&Picker>,
+    quick: &[SharedString],
+    gifs: &Rc<RefCell<GifPlayers>>,
+    window: &mut Window,
+) -> AnyElement {
+    let el = message_row_inner(row, chat, view, picker, quick, gifs, window);
+    // Group senders get their picture in the 64px gutter, level with their
+    // name, so bubbles keep the same alignment as everywhere else.
+    match row {
+        MessageRow::Bubble { from_me: false, sender: Some(sender), .. } => div()
+            .relative()
+            .child(el)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(9.))
+                    .left(px(64. - 8. - SENDER_AVATAR))
+                    .child(avatar_from(
+                        sender.initials.clone(),
+                        sender.color,
+                        sender.avatar.clone(),
+                        SENDER_AVATAR,
+                    )),
+            )
+            .into_any_element(),
+        _ => el,
+    }
+}
+
+/// Up to two initials for a sender label like "Ana Lima", "~ Ana" or "+1 555…".
+fn name_initials(name: &str) -> String {
+    let name = name.trim_start_matches('~').trim();
+    if name.starts_with('+') {
+        return "#".into();
+    }
+    name.split_whitespace()
+        .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
+        .take(2)
+        .collect::<String>()
+        .to_uppercase()
+}
+
+fn message_row_inner(
     row: &MessageRow,
     chat: &SharedString,
     view: &WeakEntity<Wpui>,
@@ -2955,11 +3024,9 @@ fn message_row(
                                     .italic()
                                     .text_color(theme::text_secondary())
                                     .child(icon(Icon::Ban, px(14.)).text_color(theme::text_secondary()))
-                                    .child(label),
-                            )
-                            .when(last, |el| {
-                                el.child(div().px(px(6.)).pt(px(3.)).text_size(px(11.)).text_color(theme::text_secondary()).child(time.clone()))
-                            }),
+                                    .child(label)
+                                    .child(bubble_meta(time, false, false, *delivery, false).ml(px(4.))),
+                            ),
                     )
                     .into_any_element();
             }
@@ -2998,15 +3065,18 @@ fn message_row(
                 // Stickers float on the wallpaper, no bubble.
                 Some(m) if m.kind == MediaKind::Sticker => div()
                     .id(SharedString::from(format!("m-{id}")))
+                    .relative()
                     .cursor_pointer()
                     .on_click(activate)
                     .children(quote_el)
                     .child(media_image(m, id, 150., 150., false))
+                    .child(div().absolute().bottom(px(4.)).right(px(4.)).child(bubble_meta(time, *edited, from_me, *delivery, true)))
                     .into_any_element(),
                 Some(m) if m.is_visual() || m.kind == MediaKind::Location => {
                     let caption = m.caption.clone().or_else(|| {
                         (m.kind == MediaKind::Location).then(|| m.title.clone()).flatten()
                     });
+                    let has_caption = caption.is_some();
                     shape(div())
                         .flex()
                         .flex_col()
@@ -3039,7 +3109,16 @@ fn message_row(
                                             .child(media_overlay(m))
                                             .into_any_element(),
                                     },
-                                ),
+                                )
+                                .when(!has_caption, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(6.))
+                                            .right(px(6.))
+                                            .child(bubble_meta(time, *edited, from_me, *delivery, true)),
+                                    )
+                                }),
                         )
                         .when_some(caption, |el, caption| {
                             el.child(
@@ -3048,9 +3127,17 @@ fn message_row(
                                     .px(px(9.))
                                     .pt_1()
                                     .pb(px(4.))
-                                    .text_sm()
-                                    .text_color(fg)
-                                    .child(rich_text(id, &caption, &data::find_links(&caption), from_me)),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_end()
+                                    .gap_x(px(8.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(fg)
+                                            .child(rich_text(id, &caption, &data::find_links(&caption), from_me)),
+                                    )
+                                    .child(bubble_meta(time, *edited, from_me, *delivery, false).ml_auto()),
                             )
                         })
                         .into_any_element()
@@ -3078,6 +3165,14 @@ fn message_row(
                                 .child(rich_text(id, &caption, &data::find_links(&caption), from_me)),
                         )
                     })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .px(px(7.))
+                            .pt(px(3.))
+                            .child(bubble_meta(time, *edited, from_me, *delivery, false)),
+                    )
                     .into_any_element(),
                 None => shape(div())
                     .flex()
@@ -3087,16 +3182,17 @@ fn message_row(
                     .bg(bubble_bg(from_me))
                     .children(quote_el.map(|q| q.mx(px(-6.)).mt(px(-3.))))
                     .when_some(preview.as_ref(), |el, p| el.child(preview_card(id, p, from_me)))
-                    .child(div().text_sm().text_color(fg).child(rich_text(id, text, links, from_me)))
-                    .when(*edited, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(10.))
-                                .italic()
-                                .text_color(if from_me { rgba(0xffffff_b3) } else { theme::text_secondary() })
-                                .child("edited"),
-                        )
-                    })
+                    // Short text and the time share a line; long text pushes
+                    // the time onto its own line, still at the right.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_end()
+                            .gap_x(px(8.))
+                            .child(div().text_sm().text_color(fg).child(rich_text(id, text, links, from_me)))
+                            .child(bubble_meta(time, *edited, from_me, *delivery, false).ml_auto().mb(px(-3.))),
+                    )
                     .into_any_element(),
             };
 
@@ -3120,8 +3216,8 @@ fn message_row(
                 }
             };
 
-            // On hover: two quiet buttons (react, reply) and this message's
-            // time. The emoji bar only appears after clicking react.
+            // On hover: quiet react / reply / delete buttons. The emoji bar
+            // only appears after clicking react.
             let picker_mode = picker.filter(|p| &p.id == id).map(|p| p.mode);
             let quiet_button = |key: &str, glyph: Icon| {
                 div()
@@ -3239,7 +3335,6 @@ fn message_row(
                             .tooltip(tip("Delete"))
                             .on_click(call(|this, chat, id, window, cx| this.ask_delete(chat, id, window, cx))),
                     )
-                    .child(div().px_1().text_xs().text_color(theme::text_secondary()).child(time.clone()))
             };
 
             let chips = (!reactions.is_empty()).then(|| {
@@ -3272,21 +3367,6 @@ fn message_row(
                     }))
             });
 
-            // Time (and ticks) once, under the last bubble of a run.
-            let meta = last.then(|| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px(px(6.))
-                    .pt(px(3.))
-                    .text_size(px(11.))
-                    .text_color(theme::text_secondary())
-                    .when(from_me, |el| el.justify_end())
-                    .child(time.clone())
-                    .when(from_me, |el| el.child(ticks(*delivery, false)))
-            });
-
             let line = {
                 let bubble = div().max_w(relative(0.65)).child(bubble);
                 let row = div()
@@ -3308,12 +3388,36 @@ fn message_row(
                 .when_some(sender.clone(), |el, sender| el.child(sender_label(sender).px(px(6.)).pb(px(3.))))
                 .child(line)
                 .children(chips)
-                .children(meta)
                 .into_any_element()
         }
     };
     // Rows carry their own spacing: list items can't share a flex gap.
     div().px(px(64.)).py(px(1.)).child(content).into_any_element()
+}
+
+/// "typing…" (or "Ana typing…" in groups) as an incoming bubble under the
+/// last message, lined up with the message rows.
+fn typing_bubble(label: String) -> AnyElement {
+    // A flex row, so the bubble hugs its text instead of stretching.
+    div()
+        .flex()
+        .flex_none()
+        .px(px(64.))
+        .pt(px(4.))
+        .pb(px(6.))
+        .child(
+            div()
+                .max_w(relative(0.65))
+                .px(px(13.))
+                .py(px(8.))
+                .rounded(px(18.))
+                .bg(bubble_bg(false))
+                .text_sm()
+                .italic()
+                .text_color(theme::text_secondary())
+                .child(label),
+        )
+        .into_any_element()
 }
 
 fn bubble_bg(from_me: bool) -> Rgba {
@@ -3551,7 +3655,7 @@ fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Wpui>) -> AnyElement
             .gap_1()
             .min_w_0()
             .text_color(theme::text_secondary())
-            .when_some(row.last_delivery, |el, d| el.child(ticks(d, false)))
+            .when_some(row.last_delivery, |el, d| el.child(ticks(d, false, 16.)))
             .when_some(row.last_media, |el, kind| {
                 el.child(icon(media_icon(kind), px(15.)).text_color(theme::text_secondary()))
             })
