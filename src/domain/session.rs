@@ -13,6 +13,11 @@
 //! [`Session::list_revision`] / [`Session::conversation_revision`] tell the
 //! view when a cached chat list or conversation is stale. No dirty flags.
 //!
+//! The user's own actions go the same way: the shell turns a click or a key
+//! press into an [`Intent`] and hands it to [`Session::act`], which updates
+//! the store and returns effects. Commands that change nothing locally (group
+//! admin, number lookups) still go straight to WhatsApp.
+//!
 //! Known debt until the storage split (step 7): [`Store`] still lives in
 //! `data.rs` next to its SQLite code. The session only uses its in-memory
 //! methods; it must never call `Store::load`, `persist` or `clear`.
@@ -23,9 +28,9 @@ use std::time::{Duration, Instant};
 
 use crate::data::Store;
 
-use super::ids::{Jid, MessageId};
-use super::model::{MediaKind, NameKind};
-use super::protocol::{GroupInfo, WaCommand, WaEvent};
+use super::ids::{Jid, MessageId, Reactor};
+use super::model::{Delivery, Media, MediaKind, Message, NameKind, Quote};
+use super::protocol::{GroupInfo, QuoteTarget, WaCommand, WaEvent};
 
 /// Leave the sync screen once history has gone quiet for this long…
 pub const SYNC_IDLE: Duration = Duration::from_secs(10);
@@ -33,6 +38,8 @@ pub const SYNC_IDLE: Duration = Duration::from_secs(10);
 pub const SYNC_NO_START: Duration = Duration::from_secs(45);
 /// Drop a peer's typing indicator if they go quiet this long.
 pub const TYPING_TTL: Duration = Duration::from_secs(15);
+/// Tell WhatsApp we've paused after this long without keystrokes.
+pub const COMPOSING_IDLE: Duration = Duration::from_secs(3);
 /// Seconds a message may be old and still raise a notification.
 pub const NOTIFY_FRESH_SECS: i64 = 120;
 
@@ -86,6 +93,42 @@ pub struct Ctx {
     pub at: Instant,
 }
 
+/// Something the user did, in the session's terms.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Intent {
+    /// Opened (or re-opened) a chat: mark it read and stop composing elsewhere.
+    OpenChat(Jid),
+    /// Started a 1:1 chat from the contact picker (creates it if needed).
+    StartChat(Jid),
+    /// The composer's text changed in `chat`; `empty` once it's blank again.
+    ComposerChanged { chat: Jid, empty: bool },
+    SendText { chat: Jid, text: String, quote: Option<QuoteTarget> },
+    /// Files picked or dropped; the caption goes on the first one, as does the quote.
+    SendFiles { chat: Jid, files: Vec<OutgoingFile>, caption: Option<String>, quote: Option<QuoteTarget> },
+    /// A GIF or sticker we already have, from the picker.
+    SendSaved { chat: Jid, media: Media },
+    /// Toggle our `emoji` reaction on a message (same emoji again removes it).
+    React { chat: Jid, id: MessageId, emoji: String },
+    /// Delete for everyone (our sent messages only) or just here.
+    Delete { chat: Jid, id: MessageId, everyone: bool },
+    ToggleQuickReaction(String),
+    /// Change our display name.
+    SetName(String),
+}
+
+/// A file about to be sent, with what the shell read from disk about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutgoingFile {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub mimetype: String,
+    pub file_name: Option<String>,
+    pub file_length: Option<u64>,
+    /// Images only.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
 /// Something the shell must do after an event. Applied in order.
 #[derive(Debug, PartialEq)]
 // Effects live for one event in a short Vec; boxing commands would buy nothing.
@@ -109,6 +152,12 @@ pub enum Effect {
     CloseChat,
     /// Select this chat and scroll to its newest message.
     OpenChat(Jid),
+    /// Remove this chat's notifications from Notification Center.
+    ClearNotification(Jid),
+    /// Delete a file we downloaded (a message deleted here).
+    RemoveFile(PathBuf),
+    /// We sent something to this chat: scroll it to the newest message.
+    Sent(Jid),
     /// Something on screen may have changed: redraw. Always the last effect.
     /// (Which cached views are stale is answered by the revisions, not here.)
     Redraw,
@@ -141,6 +190,10 @@ pub struct Session {
     downloading: HashSet<(Jid, MessageId)>,
     /// Bumped whenever `downloading` changes (rows show a spinner).
     downloads_rev: u64,
+    /// The chat we've told "composing" and not yet "paused", and when to pause.
+    composing: Option<(Jid, Instant)>,
+    /// Numbers our `local-…` message ids until the server gives real ones.
+    next_local_id: u64,
 }
 
 /// Everything an open conversation's rows are built from. If it equals the
@@ -170,20 +223,27 @@ impl Session {
             typing_until: HashMap::new(),
             downloading: HashSet::new(),
             downloads_rev: 0,
+            composing: None,
+            next_local_id: 0,
         }
     }
 
     /// The earliest moment [`Session::tick`] has work to do, if any.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.typing_until.values().copied().chain(self.sync_deadline()).min()
+        self.typing_until
+            .values()
+            .copied()
+            .chain(self.sync_deadline())
+            .chain(self.composing.as_ref().map(|(_, until)| *until))
+            .min()
     }
 
     /// Does whatever has come due by `ctx.at`: expires typing indicators
-    /// (TYPING_TTL after the last "typing" event) and leaves the sync screen
-    /// once history has gone quiet (SYNC_IDLE after the last chunk, or
-    /// SYNC_NO_START after pairing with no chunk), asking for avatars then if
-    /// online. Ends with `badge()` if changed and `Redraw`. Calling it early or
-    /// twice is harmless.
+    /// (TYPING_TTL after the last "typing" event), pauses our own composing
+    /// after COMPOSING_IDLE, and leaves the sync screen once history has gone
+    /// quiet (SYNC_IDLE after the last chunk, or SYNC_NO_START after pairing
+    /// with no chunk), asking for avatars then if online. Ends with `badge()`
+    /// if changed and `Redraw`. Calling it early or twice is harmless.
     pub fn tick(&mut self, ctx: &Ctx) -> Vec<Effect> {
         let mut effects = Vec::new();
         let mut expired = Vec::new();
@@ -200,6 +260,9 @@ impl Session {
                 c.set_typing(sender, false, false);
             }
         }
+        if self.composing.as_ref().is_some_and(|(_, deadline)| *deadline <= ctx.at) {
+            self.stop_composing(&mut effects);
+        }
         if self.sync_deadline().is_some_and(|deadline| deadline <= ctx.at) {
             self.link = Link::Linked;
             if self.connection == Connection::Online
@@ -213,6 +276,279 @@ impl Session {
         }
         effects.push(Effect::Redraw);
         effects
+    }
+
+    /// Handles one thing the user did. Port of the old `Wpui` methods
+    /// (`open_chat`, `on_composer_change`, `stop_composing`, `send_message`,
+    /// `send_files`, `send_saved`, `react`, `delete_message`,
+    /// `toggle_quick_reaction`, `save_name`, `start_chat`): their store and
+    /// WhatsApp parts, in their order. Ends like `apply` (badge, `Redraw`).
+    pub fn act(&mut self, intent: Intent, ctx: &Ctx) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match intent {
+            Intent::OpenChat(jid) => {
+                self.stop_composing(&mut effects);
+                if let Some(chat) = self.store.get_mut(&jid) {
+                    let receipts = chat.unread_receipts();
+                    chat.unread = 0;
+                    effects.push(Effect::ClearNotification(jid.clone()));
+                    if !receipts.is_empty() {
+                        effects.push(Effect::Wa(WaCommand::MarkRead {
+                            chat: jid,
+                            messages: receipts,
+                        }));
+                    }
+                    effects.push(Effect::Save);
+                }
+            }
+            Intent::StartChat(jid) => {
+                self.store.ensure_chat(&jid);
+                effects.push(Effect::Save);
+            }
+            Intent::ComposerChanged { chat, empty } => {
+                if empty {
+                    self.stop_composing(&mut effects);
+                } else {
+                    if self.composing.as_ref().map(|(c, _)| c) != Some(&chat) {
+                        // The open chat can change without `OpenChat` (e.g. a new
+                        // group), so pause wherever we were composing before.
+                        self.stop_composing(&mut effects);
+                        effects.push(Effect::Wa(WaCommand::SetTyping {
+                            chat: chat.clone(),
+                            typing: true,
+                        }));
+                    }
+                    self.composing = Some((chat, ctx.at + COMPOSING_IDLE));
+                }
+            }
+            Intent::SendText { chat, text, quote } => {
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    let local_id = self.next_local_id(ctx.now);
+                    self.store.add_local(
+                        &chat,
+                        Message {
+                            id: local_id.clone(),
+                            text: text.clone(),
+                            timestamp: ctx.now,
+                            from_me: true,
+                            delivery: Delivery::Pending,
+                            sender_name: None,
+                            sender_jid: None,
+                            media: None,
+                            link: None,
+                            quote: quote.as_ref().map(|q| Quote {
+                                id: q.id.clone(),
+                                sender_jid: q.sender_jid.clone(),
+                                text: q.text.clone(),
+                            }),
+                            reactions: Vec::new(),
+                            deleted: false,
+                            edited: false,
+                        },
+                    );
+                    effects.push(Effect::Wa(WaCommand::Send {
+                        chat: chat.clone(),
+                        local_id,
+                        text,
+                        quote,
+                    }));
+                    self.stop_composing(&mut effects);
+                    effects.push(Effect::Sent(chat));
+                    effects.push(Effect::Save);
+                }
+            }
+            Intent::SendFiles { chat, files, caption, quote } => {
+                if !files.is_empty() {
+                    let mut caption =
+                        caption.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+                    let mut quote = quote;
+                    for file in files {
+                        let local_id = self.next_local_id(ctx.now);
+                        let label = match file.kind {
+                            MediaKind::Image => "Photo".to_string(),
+                            MediaKind::Video => "Video".to_string(),
+                            _ => file.file_name.clone().unwrap_or_else(|| "Document".into()),
+                        };
+                        let this_caption = caption.take();
+                        let this_quote = quote.take();
+                        self.store.add_local(
+                            &chat,
+                            Message {
+                                id: local_id.clone(),
+                                text: this_caption.clone().unwrap_or(label),
+                                timestamp: ctx.now,
+                                from_me: true,
+                                delivery: Delivery::Pending,
+                                sender_name: None,
+                                sender_jid: None,
+                                media: Some(Media {
+                                    kind: file.kind,
+                                    mimetype: Some(file.mimetype),
+                                    file_name: file.file_name,
+                                    file_length: file.file_length,
+                                    seconds: None,
+                                    width: file.width,
+                                    height: file.height,
+                                    caption: this_caption.clone(),
+                                    latitude: None,
+                                    longitude: None,
+                                    thumbnail: None,
+                                    // Show our own copy; nothing to download.
+                                    file: Some(file.path.clone()),
+                                    source: None,
+                                    unavailable: false,
+                                }),
+                                quote: this_quote.as_ref().map(|q| Quote {
+                                    id: q.id.clone(),
+                                    sender_jid: q.sender_jid.clone(),
+                                    text: q.text.clone(),
+                                }),
+                                reactions: Vec::new(),
+                                link: None,
+                                deleted: false,
+                                edited: false,
+                            },
+                        );
+                        effects.push(Effect::Wa(WaCommand::SendMedia {
+                            chat: chat.clone(),
+                            local_id,
+                            path: file.path,
+                            caption: this_caption,
+                            quote: this_quote,
+                        }));
+                    }
+                    self.stop_composing(&mut effects);
+                    effects.push(Effect::Sent(chat));
+                    effects.push(Effect::Save);
+                }
+            }
+            Intent::SendSaved { chat, media } => {
+                let local_id = self.next_local_id(ctx.now);
+                let label = if media.kind == MediaKind::Sticker { "Sticker" } else { "GIF" };
+                let mut echo = media.clone();
+                echo.caption = None;
+                echo.unavailable = false;
+                self.store.add_local(
+                    &chat,
+                    Message {
+                        id: local_id.clone(),
+                        text: label.to_string(),
+                        timestamp: ctx.now,
+                        from_me: true,
+                        delivery: Delivery::Pending,
+                        sender_name: None,
+                        sender_jid: None,
+                        media: Some(echo),
+                        quote: None,
+                        reactions: Vec::new(),
+                        link: None,
+                        deleted: false,
+                        edited: false,
+                    },
+                );
+                effects.push(Effect::Wa(WaCommand::SendSaved {
+                    chat: chat.clone(),
+                    local_id,
+                    media,
+                }));
+                effects.push(Effect::Sent(chat));
+                effects.push(Effect::Save);
+            }
+            Intent::React { chat, id, emoji } => {
+                if let Some(target) = self.quote_target(&chat, &id) {
+                    let current = self.store.message(&chat, &id).and_then(|m| {
+                        m.reactions.iter().find(|r| r.sender == Reactor::Me).map(|r| r.emoji.clone())
+                    });
+                    let emoji = if current.as_deref() == Some(emoji.as_str()) {
+                        String::new()
+                    } else {
+                        emoji
+                    };
+                    // Show it straight away; the server echo is idempotent.
+                    self.store.apply_reaction(&chat, &id, &Reactor::Me, &emoji);
+                    effects.push(Effect::Wa(WaCommand::React { chat, target, emoji }));
+                    effects.push(Effect::Save);
+                }
+            }
+            Intent::Delete { chat, id, everyone } => {
+                if let Some(m) = self.store.message(&chat, &id).cloned() {
+                    // Not yet on the server: nothing to tell anyone, just drop it.
+                    let sent = !m.id.as_str().starts_with("local-");
+                    if everyone && sent {
+                        self.store.mark_deleted(&chat, &id);
+                        effects.push(Effect::Wa(WaCommand::DeleteForEveryone { chat, id }));
+                    } else {
+                        if let Some(file) = m
+                            .media
+                            .as_ref()
+                            .and_then(|media| media.file.clone())
+                            .filter(|_| !m.from_me)
+                        {
+                            effects.push(Effect::RemoveFile(file));
+                        }
+                        self.store.remove_message(&chat, &id);
+                        if sent {
+                            effects.push(Effect::Wa(WaCommand::DeleteForMe {
+                                chat,
+                                id,
+                                from_me: m.from_me,
+                                sender_jid: m.sender_jid,
+                                timestamp: m.timestamp,
+                            }));
+                        }
+                    }
+                    effects.push(Effect::Save);
+                }
+            }
+            Intent::ToggleQuickReaction(emoji) => {
+                if !self.store.toggle_quick_reaction(&emoji) {
+                    effects.push(Effect::Notice(format!(
+                        "The quick bar holds 1 to {} emoji",
+                        crate::emoji::MAX_QUICK
+                    )));
+                }
+                effects.push(Effect::Save);
+            }
+            Intent::SetName(name) => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    effects.push(Effect::Notice("Your name can't be empty".into()));
+                } else if Some(&name) != self.store.profile().0.as_ref() {
+                    effects.push(Effect::Wa(WaCommand::SetPushName(name.clone())));
+                    // Show it straight away; the server confirms with a notice.
+                    self.store.set_profile(name, None);
+                    effects.push(Effect::Save);
+                }
+            }
+        }
+        if let Some(effect) = self.badge() {
+            effects.push(effect);
+        }
+        effects.push(Effect::Redraw);
+        effects
+    }
+
+    /// Builds a [`QuoteTarget`] for a message in the store, for replying or reacting.
+    pub fn quote_target(&self, chat: &Jid, id: &MessageId) -> Option<QuoteTarget> {
+        let m = self.store.message(chat, id)?;
+        Some(QuoteTarget {
+            id: m.id.clone(),
+            from_me: m.from_me,
+            sender_jid: m.sender_jid.clone(),
+            text: m.text.clone(),
+        })
+    }
+
+    fn next_local_id(&mut self, now: i64) -> MessageId {
+        self.next_local_id += 1;
+        MessageId::new(format!("local-{now}-{}", self.next_local_id))
+    }
+
+    fn stop_composing(&mut self, effects: &mut Vec<Effect>) {
+        if let Some((chat, _)) = self.composing.take() {
+            effects.push(Effect::Wa(WaCommand::SetTyping { chat, typing: false }));
+        }
     }
 
     /// Revision of the chat list's inputs (any store change).
@@ -291,6 +627,7 @@ impl Session {
                 self.store.reset();
                 self.avatars_requested.clear();
                 self.typing_until.clear();
+                self.composing = None;
                 self.downloading.clear();
                 self.downloads_rev += 1;
                 self.link = Link::Starting;
@@ -566,3 +903,7 @@ fn first_line(text: &str) -> String {
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "session_intent_tests.rs"]
+mod intent_tests;

@@ -29,8 +29,10 @@ use panels::{GroupPanel, SidebarMode};
 use viewer::Viewer;
 
 use crate::data::{self, Store};
-use crate::domain::session::{Connection, ConversationRevision, Ctx, Effect, Link, NotifyPrefs, Session, SyncProgress};
-use crate::domain::model::{Chat, Delivery, Jid, Media, MediaKind, Message, MessageId, Quote, Reactor};
+use crate::domain::session::{
+    Connection, ConversationRevision, Ctx, Effect, Intent, Link, NotifyPrefs, OutgoingFile, Session, SyncProgress,
+};
+use crate::domain::model::{Chat, Delivery, Jid, Media, MediaKind, MessageId, Reactor};
 use crate::icons::{Icon, icon};
 use crate::fields::{self, area, line};
 use crate::tooltip::{tip, tip_detail, tip_key};
@@ -47,8 +49,6 @@ enum Filter {
     Groups,
 }
 
-/// Tell WhatsApp we've paused after this long without keystrokes.
-const COMPOSING_IDLE: Duration = Duration::from_secs(3);
 
 pub struct Wpui {
     /// Chats and the WhatsApp-facing rules; see `domain::session`.
@@ -120,16 +120,11 @@ pub struct Wpui {
     /// The video playing inline, shared with the message list's row renderer.
     playing: Rc<RefCell<Option<Playing>>>,
     focus_handle: FocusHandle,
-    next_local_id: u64,
     save_pending: bool,
     /// "Log out" was clicked once and is waiting for a confirming click.
     confirm_logout: bool,
     /// Sleeps until the session's next deadline, then ticks it.
     wake: Option<(Instant, Task<()>)>,
-    /// The chat we've sent "composing" to and not yet "paused".
-    composing: Option<Jid>,
-    /// Clears outbound composing after the composer goes idle.
-    composing_pause: Option<Task<()>>,
     _events: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -295,12 +290,9 @@ impl Wpui {
             notice_seq: 0,
             pending_number: None,
             focus_handle: cx.focus_handle(),
-            next_local_id: 0,
             save_pending: false,
             confirm_logout: false,
             wake: None,
-            composing: None,
-            composing_pause: None,
             _events: events_task,
             _subscriptions: subscriptions,
         }
@@ -321,6 +313,12 @@ impl Wpui {
             now: data::now(),
             at: Instant::now(),
         }
+    }
+
+    /// Hands something the user did to the session and carries out the result.
+    fn act(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let effects = self.session.act(intent, &self.ctx(cx));
+        self.run_effects(effects, cx);
     }
 
     /// Lets the session do whatever has come due (typing expiry, sync timeout).
@@ -377,6 +375,15 @@ impl Wpui {
                     self.selected = Some(chat);
                     self.jump_to_latest = true;
                 }
+                Effect::ClearNotification(chat) => notify::clear(chat.as_str()),
+                Effect::RemoveFile(path) => {
+                    let _ = std::fs::remove_file(path);
+                }
+                Effect::Sent(chat) => {
+                    if self.selected.as_ref() == Some(&chat) {
+                        self.jump_to_latest = true;
+                    }
+                }
                 Effect::Redraw => cx.notify(),
                 Effect::NumberChecked { number, jid } => {
                     if self.pending_number.as_deref() == Some(number.as_str()) {
@@ -420,13 +427,6 @@ impl Wpui {
             }
         }
         self.arm_wake(cx);
-    }
-
-    /// Keeps the Dock badge in step with the unread total.
-    fn update_badge(&mut self) {
-        if let Some(Effect::Badge(unread)) = self.session.badge() {
-            notify::set_badge(unread);
-        }
     }
 
     fn finish_sync(&mut self, cx: &mut Context<Self>) {
@@ -665,16 +665,9 @@ impl Wpui {
     }
 
     fn open_chat(&mut self, jid: Jid, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_composing();
-        let Some(chat) = self.session.store.get_mut(&jid) else { return };
-        let receipts = chat.unread_receipts();
-        chat.unread = 0;
-        let name = chat.display_name();
-        notify::clear(jid.as_str());
-        self.update_badge();
-        if !receipts.is_empty() {
-            self.wa.send(WaCommand::MarkRead { chat: jid.clone(), messages: receipts });
-        }
+        // Marks it read, clears its notifications, pauses composing elsewhere.
+        self.act(Intent::OpenChat(jid.clone()), cx);
+        let Some(name) = self.session.store.get(&jid).map(|c| c.display_name()) else { return };
         self.playing.borrow_mut().take();
         self.gif_players.borrow_mut().clear();
         self.reaction_picker.borrow_mut().take();
@@ -687,49 +680,17 @@ impl Wpui {
         self.composer
             .update(cx, |c, cx| c.set_placeholder(format!("Message {name}"), window, cx));
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
-        self.schedule_save(cx);
         cx.notify();
     }
 
     fn on_composer_change(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.selected.clone() else { return };
         let empty = fields::area_value_trimmed(&self.composer, cx).is_empty();
-        if empty {
-            self.stop_composing();
-            return;
-        }
-        if self.composing.as_ref() != Some(&chat) {
-            // The open chat can change without `open_chat` (e.g. a new
-            // group), so pause wherever we were composing before.
-            self.stop_composing();
-            self.wa.send(WaCommand::SetTyping { chat: chat.clone(), typing: true });
-            self.composing = Some(chat);
-        }
-        self.composing_pause = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(COMPOSING_IDLE).await;
-            this.update(cx, |this, _| this.stop_composing()).ok();
-        }));
-    }
-
-    fn stop_composing(&mut self) {
-        self.composing_pause.take();
-        if let Some(chat) = self.composing.take() {
-            self.wa.send(WaCommand::SetTyping { chat, typing: false });
-        }
-    }
-
-    fn quote_target(&self, chat: &Jid, id: &MessageId) -> Option<QuoteTarget> {
-        let m = self.session.store.message(chat, id)?;
-        Some(QuoteTarget {
-            id: m.id.clone(),
-            from_me: m.from_me,
-            sender_jid: m.sender_jid.clone(),
-            text: m.text.clone(),
-        })
+        self.act(Intent::ComposerChanged { chat, empty }, cx);
     }
 
     fn start_reply(&mut self, chat: &Jid, id: &MessageId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.quote_target(chat, id) else { return };
+        let Some(target) = self.session.quote_target(chat, id) else { return };
         let (name, color) = if target.from_me {
             ("You".to_string(), theme::accent_dark())
         } else {
@@ -751,18 +712,8 @@ impl Wpui {
 
     /// Toggles our `emoji` reaction on a message.
     fn react(&mut self, chat: &Jid, id: &MessageId, emoji: &str, cx: &mut Context<Self>) {
-        let Some(target) = self.quote_target(chat, id) else { return };
-        let current = self
-            .session.store
-            .message(chat, id)
-            .and_then(|m| m.reactions.iter().find(|r| r.sender == Reactor::Me).map(|r| r.emoji.clone()));
-        let emoji = if current.as_deref() == Some(emoji) { String::new() } else { emoji.to_string() };
         self.reaction_picker.borrow_mut().take();
-        // Show it straight away; the server echo is idempotent.
-        self.session.store.apply_reaction(chat, id, &Reactor::Me, &emoji);
-        self.wa.send(WaCommand::React { chat: chat.clone(), target, emoji });
-        self.schedule_save(cx);
-        cx.notify();
+        self.act(Intent::React { chat: chat.clone(), id: id.clone(), emoji: emoji.to_string() }, cx);
     }
 
     fn ask_delete(&mut self, _chat: &Jid, id: &MessageId, _window: &mut Window, cx: &mut Context<Self>) {
@@ -774,29 +725,7 @@ impl Wpui {
     /// messages, for everyone.
     fn delete_message(&mut self, chat: &Jid, id: &MessageId, everyone: bool, cx: &mut Context<Self>) {
         self.reaction_picker.borrow_mut().take();
-        let Some(m) = self.session.store.message(chat, id).cloned() else { return };
-        // Not yet on the server: nothing to tell anyone, just drop it.
-        let sent = !m.id.as_str().starts_with("local-");
-        if everyone && sent {
-            self.session.store.mark_deleted(chat, id);
-            self.wa.send(WaCommand::DeleteForEveryone { chat: chat.clone(), id: id.clone() });
-        } else {
-            if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()).filter(|_| !m.from_me) {
-                let _ = std::fs::remove_file(file);
-            }
-            self.session.store.remove_message(chat, id);
-            if sent {
-                self.wa.send(WaCommand::DeleteForMe {
-                    chat: chat.clone(),
-                    id: id.clone(),
-                    from_me: m.from_me,
-                    sender_jid: m.sender_jid.clone(),
-                    timestamp: m.timestamp,
-                });
-            }
-        }
-        self.schedule_save(cx);
-        cx.notify();
+        self.act(Intent::Delete { chat: chat.clone(), id: id.clone(), everyone }, cx);
     }
 
     fn toggle_reaction_picker(&mut self, _chat: &Jid, id: &MessageId, _window: &mut Window, cx: &mut Context<Self>) {
@@ -817,11 +746,7 @@ impl Wpui {
     }
 
     fn toggle_quick_reaction(&mut self, emoji: &str, cx: &mut Context<Self>) {
-        if !self.session.store.toggle_quick_reaction(emoji) {
-            self.show_notice(format!("The quick bar holds 1 to {} emoji", crate::emoji::MAX_QUICK), cx);
-        }
-        self.schedule_save(cx);
-        cx.notify();
+        self.act(Intent::ToggleQuickReaction(emoji.to_string()), cx);
     }
 
     fn close_reaction_picker(&mut self, cx: &mut Context<Self>) {
@@ -876,75 +801,11 @@ impl Wpui {
     /// of the first one.
     fn send_files(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone() else { return };
-        let mut caption = Some(fields::area_value_trimmed(&self.composer, cx)).filter(|c| !c.is_empty());
-        let mut quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
-        for path in paths.into_iter().filter(|p| p.is_file()) {
-            self.next_local_id += 1;
-            let local_id = MessageId::new(format!("local-{}-{}", data::now(), self.next_local_id));
-            let kind = data::kind_for_path(&path);
-            let (width, height) = match kind {
-                MediaKind::Image => image::image_dimensions(&path).map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None)),
-                _ => (None, None),
-            };
-            let file_name = path.file_name().and_then(|n| n.to_str()).map(str::to_string);
-            let label = match kind {
-                MediaKind::Image => "Photo".to_string(),
-                MediaKind::Video => "Video".to_string(),
-                _ => file_name.clone().unwrap_or_else(|| "Document".into()),
-            };
-            let this_caption = caption.take();
-            let this_quote = quote.take();
-            self.session.store.add_local(
-                &jid,
-                Message {
-                    id: local_id.clone(),
-                    text: this_caption.clone().unwrap_or(label),
-                    timestamp: data::now(),
-                    from_me: true,
-                    delivery: Delivery::Pending,
-                    sender_name: None,
-                    sender_jid: None,
-                    media: Some(Media {
-                        kind,
-                        mimetype: Some(data::mime_for_path(&path)),
-                        file_name,
-                        file_length: std::fs::metadata(&path).ok().map(|m| m.len()),
-                        seconds: None,
-                        width,
-                        height,
-                        caption: this_caption.clone(),
-                        latitude: None,
-                        longitude: None,
-                        thumbnail: None,
-                        // Show our own copy; nothing to download.
-                        file: Some(path.clone()),
-                        source: None,
-                        unavailable: false,
-                    }),
-                    quote: this_quote.as_ref().map(|q| Quote {
-                        id: q.id.clone(),
-                        sender_jid: q.sender_jid.clone(),
-                        text: q.text.clone(),
-                    }),
-                    reactions: Vec::new(),
-                    link: None,
-                    deleted: false,
-                    edited: false,
-                },
-            );
-            self.wa.send(WaCommand::SendMedia {
-                chat: jid.clone(),
-                local_id,
-                path,
-                caption: this_caption,
-                quote: this_quote,
-            });
-        }
-        self.stop_composing();
+        let caption = Some(fields::area_value_trimmed(&self.composer, cx)).filter(|c| !c.is_empty());
+        let quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
+        let files = paths.into_iter().filter(|p| p.is_file()).map(outgoing_file).collect();
+        self.act(Intent::SendFiles { chat: jid, files, caption, quote }, cx);
         fields::clear_area(&self.composer, window, cx);
-        self.jump_to_latest = true;
-        self.schedule_save(cx);
-        cx.notify();
     }
 
     /// Stickers are tiny: fetch the ones the Stickers tab shows so the grid
@@ -1005,35 +866,8 @@ impl Wpui {
     /// Sends a GIF or sticker from the picker to the open chat.
     fn send_saved(&mut self, media: Media, cx: &mut Context<Self>) {
         let Some(jid) = self.selected.clone() else { return };
-        self.next_local_id += 1;
-        let local_id = MessageId::new(format!("local-{}-{}", data::now(), self.next_local_id));
-        let label = if media.kind == MediaKind::Sticker { "Sticker" } else { "GIF" };
-        let mut echo = media.clone();
-        echo.caption = None;
-        echo.unavailable = false;
-        self.session.store.add_local(
-            &jid,
-            Message {
-                id: local_id.clone(),
-                text: label.to_string(),
-                timestamp: data::now(),
-                from_me: true,
-                delivery: Delivery::Pending,
-                sender_name: None,
-                sender_jid: None,
-                media: Some(echo),
-                quote: None,
-                reactions: Vec::new(),
-                link: None,
-                deleted: false,
-                edited: false,
-            },
-        );
-        self.wa.send(WaCommand::SendSaved { chat: jid, local_id, media });
         self.composer_emoji = false;
-        self.jump_to_latest = true;
-        self.schedule_save(cx);
-        cx.notify();
+        self.act(Intent::SendSaved { chat: jid, media }, cx);
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1042,37 +876,9 @@ impl Wpui {
         if text.is_empty() {
             return;
         }
-        self.next_local_id += 1;
-        let local_id = MessageId::new(format!("local-{}-{}", data::now(), self.next_local_id));
         let quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
-        self.session.store.add_local(
-            &jid,
-            Message {
-                id: local_id.clone(),
-                text: text.clone(),
-                timestamp: data::now(),
-                from_me: true,
-                delivery: Delivery::Pending,
-                sender_name: None,
-                sender_jid: None,
-                media: None,
-                link: None,
-                quote: quote.as_ref().map(|q| Quote {
-                    id: q.id.clone(),
-                    sender_jid: q.sender_jid.clone(),
-                    text: q.text.clone(),
-                }),
-                reactions: Vec::new(),
-                deleted: false,
-                edited: false,
-            },
-        );
-        self.wa.send(WaCommand::Send { chat: jid, local_id, text, quote });
-        self.stop_composing();
+        self.act(Intent::SendText { chat: jid, text, quote }, cx);
         fields::clear_area(&self.composer, window, cx);
-        self.jump_to_latest = true;
-        self.schedule_save(cx);
-        cx.notify();
     }
 
     // ----------------------------------------------------------- onboarding
@@ -2125,6 +1931,24 @@ impl Render for Wpui {
 }
 
 // ------------------------------------------------------------------ helpers
+
+/// What we tell the session about a file we're about to send.
+fn outgoing_file(path: std::path::PathBuf) -> OutgoingFile {
+    let kind = data::kind_for_path(&path);
+    let (width, height) = match kind {
+        MediaKind::Image => image::image_dimensions(&path).map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None)),
+        _ => (None, None),
+    };
+    OutgoingFile {
+        kind,
+        mimetype: data::mime_for_path(&path),
+        file_name: path.file_name().and_then(|n| n.to_str()).map(str::to_string),
+        file_length: std::fs::metadata(&path).ok().map(|m| m.len()),
+        width,
+        height,
+        path,
+    }
+}
 
 fn notify_prefs(settings: &crate::settings::Settings) -> NotifyPrefs {
     NotifyPrefs {

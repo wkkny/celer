@@ -157,9 +157,8 @@ impl Wpui {
             return;
         }
         if Some(&name) != self.session.store.profile().0.as_ref() {
-            self.wa.send(WaCommand::SetPushName(name.clone()));
-            // Show it straight away; the server confirms with a notice.
-            self.session.store.set_profile(name, None);
+            // Shown straight away; the server confirms with a notice.
+            self.act(Intent::SetName(name), cx);
         }
         self.cancel_name(window, cx);
     }

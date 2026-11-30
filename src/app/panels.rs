@@ -66,7 +66,7 @@ impl Wpui {
 
     /// Opens (creating if needed) a one-to-one chat.
     pub(super) fn start_chat(&mut self, jid: Jid, window: &mut Window, cx: &mut Context<Self>) {
-        self.session.store.ensure_chat(&jid);
+        self.act(Intent::StartChat(jid.clone()), cx);
         self.set_sidebar(SidebarMode::Chats, window, cx);
         self.open_chat(jid, window, cx);
     }
