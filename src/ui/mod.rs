@@ -24,6 +24,7 @@ pub(crate) mod video;
 
 mod format;
 mod layers;
+mod voice_prototype;
 mod seek;
 mod link;
 mod updates;
@@ -244,7 +245,8 @@ impl Celer {
             }
         });
 
-        let (wa, events) = wa::start();
+        let prototype = voice_prototype::requested();
+        let (wa, events) = if prototype { wa::detached() } else { wa::start() };
         let events_task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this.update(cx, |this, cx| this.handle_wa_event(event, cx)).is_err() {
@@ -253,11 +255,11 @@ impl Celer {
             }
         });
 
-        let store = Store::load();
+        let store = if prototype { Store::default() } else { Store::load() };
         let saver = Saver::new(&store);
         // With an existing session we expect to connect straight away; show
         // the chat list (with a "Connecting…" banner) rather than a blank QR page.
-        let link = if wa::session_path().exists() { Link::Linked } else { Link::Starting };
+        let link = if prototype || wa::session_path().exists() { Link::Linked } else { Link::Starting };
 
         let settings = crate::ui::settings::Settings::load();
 
@@ -1708,6 +1710,9 @@ impl Render for Celer {
         self.refresh_chat_rows(cx);
         self.refresh_conversation();
 
+        if voice_prototype::requested() {
+            return div().size_full().font_family(".SystemUIFont").text_color(theme::text_primary()).child(voice_prototype::page());
+        }
         let root = div()
             .flex()
             .size_full()
