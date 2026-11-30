@@ -2,7 +2,7 @@
 name = "celer"
 version = "0.1.0"
 edition = "2024"
-description = "A WhatsApp-style desktop messaging UI built with GPUI"
+description = "Celer: a fast, native macOS client for WhatsApp, built with GPUI"
 license = "AGPL-3.0-only"
 
 [dependencies]
