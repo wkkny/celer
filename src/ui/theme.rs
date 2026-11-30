@@ -446,6 +446,7 @@ pub fn overlay_soft() -> Rgba {
 pub fn overlay_hover() -> Rgba {
     with_active(|a| rgba(a.tokens.overlay_hover))
 }
+#[allow(dead_code)]
 pub fn disabled() -> Rgba {
     with_active(|a| rgb(a.tokens.disabled))
 }

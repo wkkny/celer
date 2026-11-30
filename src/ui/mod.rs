@@ -1210,7 +1210,6 @@ impl Celer {
         } else {
             SharedString::default()
         };
-        let can_send = !fields::area_value_trimmed(&self.composer, cx).is_empty();
         let messages: AnyElement = match &self.conversation {
             Some(conversation) => {
                 let rows = conversation.rows.clone();
@@ -1309,7 +1308,7 @@ impl Celer {
                     .children(typing.map(typing_bubble))
                     .children(self.render_emoji_grid(cx)),
             )
-            .child(self.render_composer(&chat.jid, can_send, cx))
+            .child(self.render_composer(&chat.jid, cx))
     }
 
     /// The chat background, under both the messages and the message box
@@ -1333,9 +1332,9 @@ impl Celer {
     }
 
     /// The message box: a floating white card on the chat background, with
-    /// the reply preview inside it, emoji on the left, attach on the right,
-    /// and a round send button beside it.
-    fn render_composer(&self, chat: &Jid, can_send: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// the reply preview inside it and emoji + attach on the right of the field.
+    /// Enter sends (see the composer PressEnter subscription).
+    fn render_composer(&self, chat: &Jid, cx: &mut Context<Self>) -> impl IntoElement {
         let reply = self.composer_state.replying.as_ref().filter(|r| &r.chat == chat);
         let field_button = |id: &'static str, glyph: Icon, active: bool| {
             div()
@@ -1401,43 +1400,30 @@ impl Celer {
                     .items_center()
                     .gap_1()
                     .h(px(48.))
-                    .px(px(6.))
+                    .pl(px(14.))
+                    .pr(px(6.))
+                    .child(div().flex().items_center().flex_1().min_w_0().child(area(&self.composer)))
                     .child(
                         field_button("composer-emoji", Icon::Smile, self.composer_state.emoji_open)
                             .tooltip(tip("Emoji"))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_composer_emoji(window, cx))),
                     )
-                    .child(div().flex().items_center().flex_1().min_w_0().px_1().child(area(&self.composer)))
-                    .child(field_button("attach", Icon::Paperclip, false)
-                            .tooltip(tip("Attach photos, videos or files")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))),
+                    .child(
+                        field_button("attach", Icon::Paperclip, false)
+                            .tooltip(tip("Attach photos, videos or files"))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                    ),
             );
-
-        let send = div()
-            .id("send")
-            .tooltip(tip_key("Send", "⏎"))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(48.))
-            .rounded_full()
-            .shadow_md()
-            .when(can_send, |el| el.bg(theme::accent()).cursor_pointer().hover(|s| s.bg(theme::accent_dark())))
-            .when(!can_send, |el| el.bg(theme::disabled()))
-            .child(icon(Icon::Send, px(21.)).text_color(rgb(0xffffff)))
-            .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx)));
 
         // Sits on the chat wallpaper so the card reads as floating over it.
         div()
             .flex()
             .items_end()
-            .gap_2()
             .flex_none()
             .px(px(16.))
             .pt(px(4.))
             .pb(px(14.))
             .child(card)
-            .child(send)
     }
 
     /// Your GIFs or stickers, gathered from every chat, as a tappable grid.
@@ -1524,8 +1510,8 @@ impl Celer {
             .into_any_element()
     }
 
-    /// The full emoji grid: for typing (docked bottom-left, by the message
-    /// box) or for reacting (bottom-right).
+    /// The full emoji grid: for typing (docked bottom-right, above the
+    /// composer's emoji button) or for reacting (bottom-right).
     fn render_emoji_grid(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat = self.selected.clone()?;
         let picker = self.reaction_picker.borrow().clone();
@@ -1647,9 +1633,10 @@ impl Celer {
         Some(
             div()
                 .absolute()
-                .when(typing, |el| el.left_4())
-                .when(!typing, |el| el.right_4())
-                .bottom_4()
+                // Typing: 16px composer outer padding + 6px card right padding + 36px attach button,
+                // and 4px above drop-zone's bottom (+ 4px composer top padding = 8px above the card).
+                .when(typing, |el| el.right(px(58.)).bottom(px(4.)))
+                .when(!typing, |el| el.right_4().bottom_4())
                 .w(px(340.))
                 .flex()
                 .flex_col()

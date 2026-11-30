@@ -46,7 +46,6 @@ icons! {
     Mic => "mic",
     Play => "play",
     Search => "search",
-    Send => "send",
     Sticker => "sticker",
     Video => "video",
     Smile => "smile",
