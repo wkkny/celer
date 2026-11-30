@@ -1,4 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">W</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Celer: a message leaning forward, with speed lines. macOS layout:
+       an 824 px tile centred on the 1024 canvas; the mark is centred in it. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6d5dfc"/>
+      <stop offset="1" stop-color="#3b1fa8"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g transform="translate(512 500) scale(0.693) translate(-343.408 -525) skewX(-12)" fill="#fff">
+    <rect x="130" y="375" width="180" height="40" rx="20"/>
+    <rect x="70" y="460" width="240" height="40" rx="20" opacity=".75"/>
+    <rect x="170" y="545" width="140" height="40" rx="20" opacity=".5"/>
+    <path d="M470 300 h250 a120 120 0 0 1 120 120 v120 a120 120 0 0 1 -120 120 h-170 l-120 90 v-90 a120 120 0 0 1 -80 -113 v-127 a120 120 0 0 1 120 -120 z"/>
+  </g>
 </svg>
