@@ -4,6 +4,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod domain;
 mod wa;
 mod data;
 mod emoji;

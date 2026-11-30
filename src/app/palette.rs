@@ -387,7 +387,7 @@ impl Wpui {
                     subtitle: last.map(|m| first_line(&m.text).into()),
                     trailing: Some(if jid.ends_with("@g.us") { "Group".into() } else { last.map(|m| data::list_time(m.timestamp)).unwrap_or_default().into() }),
                     initials: chat.map(|c| c.initials()).unwrap_or_default().into(),
-                    color: chat.map(|c| c.avatar_color()).unwrap_or(theme::accent()),
+                    color: chat.map(chat_color).unwrap_or(theme::accent()),
                     avatar: chat.and_then(|c| c.avatar.clone()),
                 }
             }
@@ -421,7 +421,7 @@ impl Wpui {
                     .into()),
                     trailing: Some(data::list_time(*timestamp).into()),
                     initials: c.map(|c| c.initials()).unwrap_or_default().into(),
-                    color: c.map(|c| c.avatar_color()).unwrap_or(theme::accent()),
+                    color: c.map(chat_color).unwrap_or(theme::accent()),
                     avatar: c.and_then(|c| c.avatar.clone()),
                 }
             }

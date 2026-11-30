@@ -16,48 +16,10 @@ use whatsapp_rust::wacore::types::presence::{ChatPresence, ChatPresenceMedia, Re
 use whatsapp_rust::ChatStateType;
 use whatsapp_rust::wacore_binary::JidExt;
 
-use crate::data::{self, Delivery, LinkPreview, ME, Media, MediaKind, MediaSource, Quote, Reaction};
+use crate::data;
+use crate::domain::model::{Delivery, LinkPreview, ME, Media, MediaKind, MediaSource, Quote, Reaction};
 
-/// A message as the UI sees it.
-#[derive(Clone, Debug)]
-pub struct WaMessage {
-    /// Canonical chat id (phone-number JID for people, `@g.us` for groups).
-    pub chat: String,
-    pub id: String,
-    pub from_me: bool,
-    pub text: String,
-    /// Unix seconds.
-    pub timestamp: i64,
-    pub delivery: Delivery,
-    /// Sender's push name (their own display name), when they're not us.
-    pub sender_name: Option<String>,
-    /// Sender JID in groups; needed to send read receipts there.
-    pub sender_jid: Option<String>,
-    /// (private id, phone-number JID) for the sender, when learnt.
-    pub sender_alias: Option<(String, String)>,
-    pub media: Option<Media>,
-    pub quote: Option<Quote>,
-    pub reactions: Vec<Reaction>,
-    pub link: Option<LinkPreview>,
-    /// Deleted for everyone before we saw it (history).
-    pub deleted: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct HistoryChat {
-    pub chat: String,
-    pub name: Option<String>,
-    pub unread: usize,
-    pub messages: Vec<WaMessage>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NameKind {
-    /// Saved contact name or group subject: always wins.
-    Saved,
-    /// The contact's self-chosen push name: used only until a saved name arrives.
-    Push,
-}
+pub use crate::domain::model::{HistoryChat, NameKind, WaMessage};
 
 #[derive(Debug)]
 pub enum WaEvent {

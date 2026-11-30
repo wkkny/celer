@@ -18,7 +18,7 @@ pub(super) struct PreviewRow {
 }
 
 impl PreviewRow {
-    pub fn new(p: &data::LinkPreview) -> Self {
+    pub fn new(p: &crate::domain::model::LinkPreview) -> Self {
         Self {
             url: data::link_target(&p.url).into(),
             title: p.title.clone().map(Into::into),

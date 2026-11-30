@@ -178,11 +178,11 @@ impl Settings {
         }
     }
 
-    pub fn auto_download(&self, kind: data::MediaKind) -> bool {
+    pub fn auto_download(&self, kind: crate::domain::model::MediaKind) -> bool {
         match kind {
-            data::MediaKind::Image => self.auto_photos,
-            data::MediaKind::Sticker => self.auto_stickers,
-            data::MediaKind::Gif => self.auto_gifs,
+            crate::domain::model::MediaKind::Image => self.auto_photos,
+            crate::domain::model::MediaKind::Sticker => self.auto_stickers,
+            crate::domain::model::MediaKind::Gif => self.auto_gifs,
             _ => false,
         }
     }
@@ -210,7 +210,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::MediaKind;
+    use crate::domain::model::MediaKind;
 
     #[test]
     fn deserialize_empty_object_uses_defaults() {

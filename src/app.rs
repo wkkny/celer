@@ -28,7 +28,8 @@ use palette::Palette;
 use panels::{GroupPanel, SidebarMode};
 use viewer::Viewer;
 
-use crate::data::{self, Chat, Delivery, ME, Media, MediaKind, Message, Quote, Store};
+use crate::data::{self, Store};
+use crate::domain::model::{Chat, Delivery, ME, Media, MediaKind, Message, Quote};
 use crate::icons::{Icon, icon};
 use crate::fields::{self, area, line};
 use crate::tooltip::{tip, tip_detail, tip_key};
@@ -2413,8 +2414,18 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_string()
 }
 
+/// A chat's placeholder-avatar colour, stable per chat id.
+fn chat_color(chat: &Chat) -> Rgba {
+    const PALETTE: [u32; 10] = [
+        0x25a18e, 0x7c3aed, 0xe76f51, 0x2a9d8f, 0xd97706, 0x0ea5e9, 0xdb2777, 0x475569,
+        0x65a30d, 0xc2410c,
+    ];
+    let hash = chat.jid.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    rgb(PALETTE[hash as usize % PALETTE.len()])
+}
+
 fn avatar(chat: &Chat, size: f32) -> AnyElement {
-    avatar_from(chat.initials().into(), chat.avatar_color(), chat.avatar.clone(), size)
+    avatar_from(chat.initials().into(), chat_color(chat), chat.avatar.clone(), size)
 }
 
 fn avatar_from(initials: SharedString, color: Rgba, path: Option<PathBuf>, size: f32) -> AnyElement {
@@ -2628,7 +2639,7 @@ impl ChatRow {
             last_delivery: last.filter(|m| m.from_me).map(|m| m.delivery),
             last_media: last.and_then(|m| m.media.as_ref()).map(|m| m.kind),
             initials: chat.initials().into(),
-            color: chat.avatar_color(),
+            color: chat_color(chat),
             avatar: chat.avatar.clone(),
         }
     }
