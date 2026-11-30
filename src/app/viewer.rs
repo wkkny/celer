@@ -27,14 +27,14 @@ fn viewable(kind: MediaKind) -> bool {
 
 impl Wpui {
     pub(super) fn is_viewable(&self, chat: &Jid, id: &MessageId) -> bool {
-        self.store
+        self.session.store
             .message(chat, id)
             .and_then(|m| m.media.as_ref())
             .is_some_and(|m| viewable(m.kind))
     }
 
     pub(super) fn open_viewer(&mut self, chat: &Jid, id: &MessageId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(c) = self.store.get(chat) else { return };
+        let Some(c) = self.session.store.get(chat) else { return };
         let items: Vec<MessageId> = c
             .messages
             .iter()
@@ -69,7 +69,7 @@ impl Wpui {
         self.playing.borrow_mut().take();
         let Some(v) = &self.viewer else { return };
         let (chat, id) = (v.chat.clone(), v.current().clone());
-        let Some(media) = self.store.message(&chat, &id).and_then(|m| m.media.clone()) else { return };
+        let Some(media) = self.session.store.message(&chat, &id).and_then(|m| m.media.clone()) else { return };
         match media.file.as_ref().filter(|f| f.exists()) {
             Some(file) if matches!(media.kind, MediaKind::Video | MediaKind::Gif) => {
                 let file = file.clone();
@@ -77,7 +77,7 @@ impl Wpui {
             }
             Some(_) => {}
             None => {
-                if let Some(m) = self.store.media_mut(&chat, &id) {
+                if let Some(m) = self.session.store.media_mut(&chat, &id) {
                     m.unavailable = false;
                 }
                 self.start_download(&chat, &id, &media);
@@ -103,7 +103,7 @@ impl Wpui {
     /// Copies the current file into ~/Downloads.
     fn save_current(&mut self, cx: &mut Context<Self>) {
         let Some(v) = &self.viewer else { return };
-        let Some(media) = self.store.message(&v.chat, v.current()).and_then(|m| m.media.clone()) else { return };
+        let Some(media) = self.session.store.message(&v.chat, v.current()).and_then(|m| m.media.clone()) else { return };
         let Some(file) = media.file.filter(|f| f.exists()) else {
             self.show_notice("Still downloading…", cx);
             return;
@@ -143,16 +143,16 @@ impl Wpui {
 
     pub(super) fn render_viewer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let v = self.viewer.as_ref()?;
-        let message = self.store.message(&v.chat, v.current())?;
+        let message = self.session.store.message(&v.chat, v.current())?;
         let media = message.media.as_ref()?;
         let (has_prev, has_next) = (v.index > 0, v.index + 1 < v.items.len());
 
         let who = if message.from_me {
             "You".to_string()
         } else if let Some(jid) = &message.sender_jid {
-            self.store.sender_name(jid, message.sender_name.as_deref()).name
+            self.session.store.sender_name(jid, message.sender_name.as_deref()).name
         } else {
-            self.store.get(&v.chat).map(|c| c.display_name()).unwrap_or_default()
+            self.session.store.get(&v.chat).map(|c| c.display_name()).unwrap_or_default()
         };
         let when = chrono::Local
             .timestamp_opt(message.timestamp, 0)

@@ -84,6 +84,7 @@ impl Wpui {
         let before = (self.settings.theme_id.clone(), self.settings.follow_system);
         f(&mut self.settings);
         self.settings.save();
+        self.session.prefs = super::notify_prefs(&self.settings);
         if before != (self.settings.theme_id.clone(), self.settings.follow_system) {
             // Cached rows hold some colours; rebuild them.
             self.conversation = None;
@@ -93,7 +94,7 @@ impl Wpui {
     }
 
     fn edit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.store.profile().0.unwrap_or_default();
+        let name = self.session.store.profile().0.unwrap_or_default();
         crate::fields::set_value(&self.name_input, name, window, cx);
         self.editing_name = true;
         window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
@@ -155,17 +156,17 @@ impl Wpui {
             self.show_notice("Your name can't be empty", cx);
             return;
         }
-        if Some(&name) != self.store.profile().0.as_ref() {
+        if Some(&name) != self.session.store.profile().0.as_ref() {
             self.wa.send(WaCommand::SetPushName(name.clone()));
             // Show it straight away; the server confirms with a notice.
-            self.store.set_profile(name, None);
+            self.session.store.set_profile(name, None);
         }
         self.cancel_name(window, cx);
     }
 
     fn clear_media(&mut self, cx: &mut Context<Self>) {
         let _ = std::fs::remove_dir_all(data::data_dir().join("media").join("files"));
-        self.store.forget_downloads();
+        self.session.store.forget_downloads();
         self.conversation = None;
         self.schedule_save(cx);
         self.show_notice("Downloaded media cleared", cx);
@@ -174,8 +175,8 @@ impl Wpui {
 
     fn clear_avatars(&mut self, cx: &mut Context<Self>) {
         let _ = std::fs::remove_dir_all(data::data_dir().join("avatars"));
-        self.store.forget_avatars();
-        self.avatars_requested.clear();
+        self.session.store.forget_avatars();
+        self.session.reset_avatar_requests();
         self.chat_rows_dirty = true;
         self.schedule_save(cx);
         self.request_avatars();
@@ -185,7 +186,7 @@ impl Wpui {
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.settings;
-        let (name, phone, picture) = self.store.profile();
+        let (name, phone, picture) = self.session.store.profile();
 
         let account = section("Account")
             .child(

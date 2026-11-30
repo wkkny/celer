@@ -29,6 +29,7 @@ use panels::{GroupPanel, SidebarMode};
 use viewer::Viewer;
 
 use crate::data::{self, Store};
+use crate::domain::session::{Connection, Ctx, Effect, Link, NotifyPrefs, Session, SyncProgress};
 use crate::domain::model::{Chat, Delivery, Jid, Media, MediaKind, Message, MessageId, Quote, Reactor};
 use crate::icons::{Icon, icon};
 use crate::fields::{self, area, line};
@@ -46,46 +47,15 @@ enum Filter {
     Groups,
 }
 
-/// Where we are in linking this device to a WhatsApp account. Everything
-/// except `Linked` shows the full-window onboarding flow.
-enum Link {
-    /// Waiting for the client to either connect or ask for a QR scan.
-    Starting,
-    /// Not linked: show this QR code (dark modules, row-major) to scan.
-    Qr { modules: Vec<bool>, width: usize },
-    /// Just linked: WhatsApp is sending chat history.
-    Syncing(SyncProgress),
-    Linked,
-}
-
-struct SyncProgress {
-    started: Instant,
-    last_chunk: Option<Instant>,
-    /// WhatsApp's own 0-100 estimate, when it sends one.
-    percent: Option<u32>,
-}
-
-/// Leave the sync screen once history has gone quiet for this long…
-const SYNC_IDLE: Duration = Duration::from_secs(10);
-/// …or if it never starts at all.
-const SYNC_NO_START: Duration = Duration::from_secs(45);
 /// Drop a peer's typing indicator if they go quiet this long.
 const TYPING_TTL: Duration = Duration::from_secs(15);
 /// Tell WhatsApp we've paused after this long without keystrokes.
 const COMPOSING_IDLE: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Connection {
-    Connecting,
-    Online,
-    Offline,
-}
-
 pub struct Wpui {
-    store: Store,
+    /// Chats and the WhatsApp-facing rules; see `domain::session`.
+    session: Session,
     wa: WaHandle,
-    link: Link,
-    connection: Connection,
     selected: Option<Jid>,
     filter: Filter,
     search: Entity<InputState>,
@@ -126,8 +96,6 @@ pub struct Wpui {
     name_input: Entity<InputState>,
     storage: Option<StorageUsage>,
     _appearance: Subscription,
-    /// Last unread count shown on the Dock icon.
-    badge: usize,
     _activation: Subscription,
     /// The ⌘K switcher, when open.
     palette: Option<Palette>,
@@ -158,8 +126,6 @@ pub struct Wpui {
     focus_handle: FocusHandle,
     next_local_id: u64,
     save_pending: bool,
-    /// Chats whose profile picture has been requested this session.
-    avatars_requested: HashSet<Jid>,
     /// "Log out" was clicked once and is waiting for a confirming click.
     confirm_logout: bool,
     /// Expiry tasks for inbound typing indicators, keyed by (chat, sender).
@@ -266,7 +232,7 @@ impl Wpui {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active()
                 && let Some(jid) = this.selected.clone()
-                && this.store.get(&jid).is_some_and(|c| c.unread > 0)
+                && this.session.store.get(&jid).is_some_and(|c| c.unread > 0)
             {
                 this.open_chat(jid, window, cx);
             }
@@ -286,11 +252,11 @@ impl Wpui {
         // the chat list (with a "Connecting…" banner) rather than a blank QR page.
         let link = if wa::session_path().exists() { Link::Linked } else { Link::Starting };
 
+        let settings = crate::settings::Settings::load();
+
         Self {
-            store,
+            session: Session::new(store, link, notify_prefs(&settings)),
             wa,
-            link,
-            connection: Connection::Connecting,
             selected: None,
             filter: Filter::All,
             search,
@@ -312,8 +278,7 @@ impl Wpui {
             composer_tab: ComposerTab::Emoji,
             composer_emoji_closed: None,
             sidebar_mode: SidebarMode::Chats,
-            badge: usize::MAX,
-            settings: crate::settings::Settings::load(),
+            settings,
             settings_open: false,
             editing_name: false,
             settings_tab: SettingsTab::Account,
@@ -339,7 +304,6 @@ impl Wpui {
             focus_handle: cx.focus_handle(),
             next_local_id: 0,
             save_pending: false,
-            avatars_requested: HashSet::new(),
             confirm_logout: false,
             typing_timeouts: HashMap::new(),
             composing: None,
@@ -352,296 +316,109 @@ impl Wpui {
     // ------------------------------------------------------------ whatsapp
 
     fn handle_wa_event(&mut self, event: WaEvent, cx: &mut Context<Self>) {
-        // Work out up front which cached views this event invalidates.
-        let selected = self.selected.as_ref();
-        let (lists_changed, open_chat_changed) = match &event {
-            WaEvent::Qr(_) | WaEvent::Paired | WaEvent::Connected | WaEvent::Disconnected => {
-                (false, false)
-            }
-            WaEvent::Me(_) => (true, true),
-            WaEvent::Deleted { chat, .. }
-            | WaEvent::Edited { chat, .. }
-            | WaEvent::Removed { chat, .. }
-            | WaEvent::ChatCleared { chat, .. } => (true, selected == Some(chat)),
-            WaEvent::Profile { .. } => (false, false),
-            WaEvent::GroupCreated { .. } | WaEvent::GroupLeft { .. } | WaEvent::GroupInfo(_) => (true, true),
-            WaEvent::NumberChecked { .. } | WaEvent::Notice(_) | WaEvent::InviteLink { .. } => (false, false),
-            WaEvent::Reaction { chat, .. } => (false, selected == Some(chat)),
-            WaEvent::LoggedOut | WaEvent::History { .. } | WaEvent::Names(..) | WaEvent::Aliases(_) => {
-                (true, true)
-            }
-            WaEvent::Messages(messages) => {
-                (true, messages.iter().any(|m| selected == Some(&m.chat)))
-            }
-            WaEvent::Receipt { chat, .. }
-            | WaEvent::ReadElsewhere { chat }
-            | WaEvent::Sent { chat, .. }
-            | WaEvent::SendFailed { chat, .. }
-            | WaEvent::MediaDownloaded { chat, .. } => (true, selected == Some(chat)),
-            WaEvent::Typing { chat, .. } => (true, selected == Some(chat)),
-            // A member's picture also shows beside their bubbles in an open group.
-            WaEvent::Avatar { chat, .. } => {
-                (true, selected.is_some_and(|s| s == chat || s.is_group()))
-            }
+        let ctx = Ctx {
+            selected: self.selected.clone(),
+            focused: cx.active_window().is_some(),
+            now: data::now(),
+            at: Instant::now(),
         };
-        // Avatar replies arrive by the hundred; only look for more work on
-        // events that can introduce new chats.
-        let may_add_chats = matches!(
-            event,
-            WaEvent::Connected | WaEvent::Messages(_) | WaEvent::History { .. } | WaEvent::Names(..)
-        );
-        self.chat_rows_dirty |= lists_changed;
-        self.conversation_dirty |= open_chat_changed;
+        let effects = self.session.apply(event, &ctx);
+        self.run_effects(effects, cx);
+    }
 
-        match event {
-            WaEvent::Qr(code) => {
-                if let Ok(qr) = qrcode::QrCode::new(code.as_bytes()) {
-                    let modules = qr
-                        .to_colors()
-                        .into_iter()
-                        .map(|c| c == qrcode::Color::Dark)
-                        .collect();
-                    self.link = Link::Qr { modules, width: qr.width() };
+    /// Carries out what the session decided.
+    fn run_effects(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                Effect::Wa(command) => self.wa.send(command),
+                Effect::Notify { chat, title, body, sound } => notify::show(chat.as_str(), &title, &body, sound),
+                Effect::Badge(unread) => notify::set_badge(unread),
+                Effect::Save => self.schedule_save(cx),
+                Effect::Notice(text) => self.show_notice(text, cx),
+                Effect::CopyToClipboard(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
+                Effect::SignedOut => {
+                    Store::clear();
+                    self.selected = None;
+                    self.conversation = None;
+                    self.confirm_logout = false;
                 }
-            }
-            WaEvent::Paired => {
-                self.link = Link::Syncing(SyncProgress {
-                    started: Instant::now(),
-                    last_chunk: None,
-                    percent: None,
-                });
-                self.connection = Connection::Connecting;
-                self.watch_sync(cx);
-            }
-            WaEvent::Connected => {
-                // A fresh link stays on the sync screen until history lands.
-                if !matches!(self.link, Link::Syncing(_)) {
-                    self.link = Link::Linked;
-                }
-                self.connection = Connection::Online;
-            }
-            WaEvent::Disconnected => self.connection = Connection::Offline,
-            WaEvent::LoggedOut => {
-                // Unlinked from the phone: forget this account's chats.
-                self.store = Store::default();
-                Store::clear();
-                self.selected = None;
-                self.conversation = None;
-                self.avatars_requested.clear();
-                self.confirm_logout = false;
-                self.link = Link::Starting;
-                self.connection = Connection::Connecting;
-            }
-            WaEvent::Messages(messages) => {
-                let mut opened_chat_receipts = Vec::new();
-                let focused = cx.active_window().is_some();
-                for m in messages {
-                    let chat = m.chat.clone();
-                    // "Open" means on screen and looked at, not just selected.
-                    let open = focused && self.selected.as_ref() == Some(&chat);
-                    let incoming = !m.from_me;
-                    // Old messages delivered in a batch on reconnect stay quiet.
-                    let fresh = data::now() - m.timestamp < 120;
-                    let receipt = (m.id.clone(), m.sender_jid.clone());
-                    let (sender_jid, sender_name, text) = (m.sender_jid.clone(), m.sender_name.clone(), m.text.clone());
-                    if self.store.add_live(m, open) && incoming {
-                        if open {
-                            opened_chat_receipts.push(receipt);
-                        } else if fresh {
-                            self.notify_message(&chat, sender_jid.as_ref(), sender_name.as_deref(), &text);
-                        }
-                    }
-                }
-                if let Some(chat) = self.selected.clone()
-                    && !opened_chat_receipts.is_empty()
-                {
-                    self.wa.send(WaCommand::MarkRead { chat, messages: opened_chat_receipts });
-                }
-                self.schedule_save(cx);
-            }
-            WaEvent::History { chats, progress } => {
-                for chat in chats {
-                    self.store.add_history(chat);
-                }
-                if let Link::Syncing(sync) = &mut self.link {
-                    sync.last_chunk = Some(Instant::now());
-                    if progress.is_some() {
-                        sync.percent = sync.percent.max(progress);
-                    }
-                    if sync.percent.is_some_and(|p| p >= 100) {
-                        self.link = Link::Linked;
-                    }
-                }
-                self.schedule_save(cx);
-            }
-            WaEvent::Me(jids) => self.store.set_me(jids),
-            WaEvent::Deleted { chat, id, .. } => {
-                if self.store.mark_deleted(&chat, &id) {
-                    self.schedule_save(cx);
-                }
-            }
-            WaEvent::Edited { chat, id, text } => {
-                if self.store.edit_message(&chat, &id, text) {
-                    self.schedule_save(cx);
-                }
-            }
-            WaEvent::Removed { chat, id } => {
-                if self.store.remove_message(&chat, &id) {
-                    self.schedule_save(cx);
-                }
-            }
-            WaEvent::ChatCleared { chat, deleted } => {
-                self.store.clear_chat(&chat, deleted);
-                if deleted && self.selected.as_ref() == Some(&chat) {
+                Effect::CloseChat => {
                     self.selected = None;
                     self.conversation = None;
                 }
-                self.schedule_save(cx);
-            }
-            WaEvent::Profile { name, avatar } => {
-                self.store.set_profile(name, avatar);
-                self.schedule_save(cx);
-            }
-            WaEvent::NumberChecked { number, jid } => {
-                if self.pending_number.as_deref() == Some(number.as_str()) {
-                    self.pending_number = None;
-                    match jid {
-                        Some(jid) => {
-                            self.notice = None;
-                            if let Some(window) = cx.active_window() {
-                                let view = cx.entity();
-                                let _ = window.update(cx, |_, window, cx| {
-                                    view.update(cx, |this, cx| this.start_chat(jid, window, cx))
-                                });
+                Effect::OpenChat(chat) => {
+                    self.selected = Some(chat);
+                    self.jump_to_latest = true;
+                }
+                Effect::WatchSync => self.watch_sync(cx),
+                Effect::ExpireTypingLater { chat, sender } => {
+                    let key = (chat.clone(), sender.clone());
+                    let task = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(TYPING_TTL).await;
+                        this.update(cx, |this, cx| {
+                            let stopped = WaEvent::Typing { chat, sender, typing: false, recording: false };
+                            this.handle_wa_event(stopped, cx);
+                        })
+                        .ok();
+                    });
+                    self.typing_timeouts.insert(key, task);
+                }
+                Effect::CancelTypingExpiry { chat, sender } => {
+                    self.typing_timeouts.remove(&(chat, sender));
+                }
+                Effect::Redraw { chat_list, conversation } => {
+                    self.chat_rows_dirty |= chat_list;
+                    self.conversation_dirty |= conversation;
+                    cx.notify();
+                }
+                Effect::NumberChecked { number, jid } => {
+                    if self.pending_number.as_deref() == Some(number.as_str()) {
+                        self.pending_number = None;
+                        match jid {
+                            Some(jid) => {
+                                self.notice = None;
+                                if let Some(window) = cx.active_window() {
+                                    let view = cx.entity();
+                                    let _ = window.update(cx, |_, window, cx| {
+                                        view.update(cx, |this, cx| this.start_chat(jid, window, cx))
+                                    });
+                                }
                             }
+                            None => self.show_notice(format!("+{number} isn't on WhatsApp"), cx),
                         }
-                        None => self.show_notice(format!("+{number} isn't on WhatsApp"), cx),
                     }
                 }
-            }
-            WaEvent::GroupCreated { jid, subject } => {
-                self.store.set_names(wa::NameKind::Saved, vec![(jid.clone(), subject)]);
-                self.store.ensure_chat(&jid);
-                self.selected = Some(jid);
-                self.jump_to_latest = true;
-                self.show_notice("Group created", cx);
-            }
-            WaEvent::GroupInfo(info) => {
-                self.store.set_names(wa::NameKind::Saved, vec![(info.jid.clone(), info.subject.clone())]);
-                if let Some(panel) = self.group_panel.as_mut().filter(|p| p.jid == info.jid) {
-                    panel.info = Some(info);
+                Effect::GroupInfo(info) => {
+                    if let Some(panel) = self.group_panel.as_mut().filter(|p| p.jid == info.jid) {
+                        panel.info = Some(info);
+                    }
                 }
-            }
-            WaEvent::GroupLeft { jid } => {
-                if self.group_panel.as_ref().is_some_and(|p| p.jid == jid) {
-                    self.group_panel = None;
+                Effect::GroupLeft(jid) => {
+                    if self.group_panel.as_ref().is_some_and(|p| p.jid == jid) {
+                        self.group_panel = None;
+                    }
                 }
-                self.show_notice("You left the group", cx);
-            }
-            WaEvent::Notice(text) => self.show_notice(text, cx),
-            WaEvent::InviteLink { link, .. } => {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
-                self.show_notice("Invite link copied", cx);
-            }
-            WaEvent::Reaction { chat, target, sender, emoji } => {
-                if self.store.apply_reaction(&chat, &target, &sender, &emoji) {
-                    self.schedule_save(cx);
-                }
-            }
-            WaEvent::Aliases(pairs) => {
-                self.store.add_aliases(pairs);
-                self.schedule_save(cx);
-            }
-            WaEvent::Names(kind, names) => {
-                self.store.set_names(kind, names);
-                self.schedule_save(cx);
-            }
-            WaEvent::Receipt { chat, ids, delivery } => {
-                if self.store.set_delivery(&chat, &ids, delivery) {
-                    self.schedule_save(cx);
-                }
-            }
-            WaEvent::ReadElsewhere { chat } => {
-                if let Some(c) = self.store.get_mut(&chat) {
-                    c.unread = 0;
-                }
-                self.schedule_save(cx);
-            }
-            WaEvent::Typing { chat, sender, typing, recording } => {
-                self.apply_typing(chat, sender, typing, recording, cx);
-            }
-            WaEvent::Avatar { chat, path } => {
-                self.store.set_avatar(&chat, path);
-                self.schedule_save(cx);
-            }
-            WaEvent::MediaDownloaded { chat, id, path } => {
-                let key = (chat.clone(), id.clone());
-                self.downloading.remove(&key);
-                let open = self.open_when_downloaded.remove(&key);
-                if let Some(media) = self.store.media_mut(&chat, &id) {
-                    match &path {
-                        Some(path) => {
-                            media.file = Some(path.clone());
-                            media.unavailable = false;
+                Effect::MediaReady { chat, id, path, needs_preview } => {
+                    let key = (chat.clone(), id.clone());
+                    self.downloading.remove(&key);
+                    let open = self.open_when_downloaded.remove(&key);
+                    if let Some(file) = path.clone() {
+                        if needs_preview {
+                            self.make_video_preview(chat.clone(), id.clone(), file, cx);
                         }
-                        None => media.unavailable = true,
+                        self.viewer_media_ready(&chat, &id, cx);
+                    }
+                    if let (true, Some(path)) = (open, path) {
+                        open_path(&path);
                     }
                 }
-                if let Some(file) = path.clone() {
-                    let needs_preview = self
-                        .store
-                        .media_mut(&chat, &id)
-                        .is_some_and(|m| matches!(m.kind, MediaKind::Gif | MediaKind::Video) && m.thumbnail.is_none());
-                    if needs_preview {
-                        self.make_video_preview(chat.clone(), id.clone(), file, cx);
-                    }
-                    self.viewer_media_ready(&chat, &id, cx);
-                }
-                if let (true, Some(path)) = (open, path) {
-                    open_path(&path);
-                }
-                self.schedule_save(cx);
-            }
-            WaEvent::Sent { chat, local_id, id } => {
-                self.store.confirm_sent(&chat, &local_id, id);
-                self.schedule_save(cx);
-            }
-            WaEvent::SendFailed { chat, local_id, error } => {
-                eprintln!("wpui: send failed: {error}");
-                self.show_notice(format!("Not sent: {error}"), cx);
-                self.store.fail_sent(&chat, &local_id);
-                self.schedule_save(cx);
             }
         }
-        if may_add_chats && self.connection == Connection::Online && matches!(self.link, Link::Linked) {
-            self.request_avatars();
-        }
-        self.update_badge();
-        cx.notify();
-    }
-
-    /// Posts a notification for a new incoming message.
-    fn notify_message(&self, chat: &Jid, sender_jid: Option<&Jid>, sender_name: Option<&str>, text: &str) {
-        if !self.settings.notifications {
-            return;
-        }
-        let Some(c) = self.store.get(chat) else { return };
-        let body = if self.settings.notification_preview { first_line(text) } else { "New message".to_string() };
-        let (title, body) = match sender_jid.filter(|_| c.is_group()) {
-            Some(jid) => {
-                let who = self.store.sender_name(jid, sender_name).name;
-                (c.display_name(), format!("{who}: {body}"))
-            }
-            None => (c.display_name(), body),
-        };
-        notify::show(chat.as_str(), &title, &body, self.settings.notification_sound);
     }
 
     /// Keeps the Dock badge in step with the unread total.
     fn update_badge(&mut self) {
-        let unread = self.store.total_unread();
-        if unread != self.badge {
-            self.badge = unread;
+        if let Some(Effect::Badge(unread)) = self.session.badge() {
             notify::set_badge(unread);
         }
     }
@@ -653,11 +430,7 @@ impl Wpui {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = this.update(cx, |this, cx| {
-                    let Link::Syncing(sync) = &this.link else { return false };
-                    let done = match sync.last_chunk {
-                        Some(last) => last.elapsed() > SYNC_IDLE,
-                        None => sync.started.elapsed() > SYNC_NO_START,
-                    };
+                    let Some(done) = this.session.sync_finished(Instant::now()) else { return false };
                     if done {
                         this.finish_sync(cx);
                     } else {
@@ -674,11 +447,8 @@ impl Wpui {
     }
 
     fn finish_sync(&mut self, cx: &mut Context<Self>) {
-        self.link = Link::Linked;
-        if self.connection == Connection::Online {
-            self.request_avatars();
-        }
-        cx.notify();
+        let effects = self.session.finish_sync();
+        self.run_effects(effects, cx);
     }
 
     fn logout(&mut self, cx: &mut Context<Self>) {
@@ -703,14 +473,8 @@ impl Wpui {
 
     /// Asks for profile pictures of chats that don't have a fresh one yet.
     fn request_avatars(&mut self) {
-        let wanted: Vec<Jid> = self
-            .store
-            .stale_avatars()
-            .into_iter()
-            .filter(|jid| self.avatars_requested.insert(jid.clone()))
-            .collect();
-        if !wanted.is_empty() {
-            self.wa.send(WaCommand::FetchAvatars(wanted));
+        if let Some(Effect::Wa(command)) = self.session.request_avatars() {
+            self.wa.send(command);
         }
     }
 
@@ -724,7 +488,7 @@ impl Wpui {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let Ok(snapshot) = this.update(cx, |this, _| {
                 this.save_pending = false;
-                this.store.clone()
+                this.session.store.clone()
             }) else {
                 return;
             };
@@ -749,7 +513,7 @@ impl Wpui {
         self.chat_rows_dirty = false;
         let query = fields::value(&self.search, cx).to_lowercase();
         let rows = self
-            .store
+            .session.store
             .sorted()
             .into_iter()
             .filter(|chat| {
@@ -766,14 +530,14 @@ impl Wpui {
                     || chat.jid.as_str().contains(&query)
                     || chat.messages.iter().any(|m| m.text.to_lowercase().contains(&query))
             })
-            .map(|chat| ChatRow::new(chat, &self.store))
+            .map(|chat| ChatRow::new(chat, &self.session.store))
             .collect();
         self.chat_rows = Rc::new(rows);
     }
 
     /// Fetches photos and stickers among the open chat's latest messages.
     fn auto_download(&mut self, jid: &Jid) {
-        let Some(chat) = self.store.get(jid) else { return };
+        let Some(chat) = self.session.store.get(jid) else { return };
         let wanted: Vec<_> = chat
             .messages
             .iter()
@@ -811,7 +575,7 @@ impl Wpui {
     /// Click on a media message: open it, or fetch it and then open it.
     fn activate_media(&mut self, chat: &Jid, id: &MessageId, cx: &mut Context<Self>) {
         let Some(media) = self
-            .store
+            .session.store
             .get(chat)
             .and_then(|c| c.messages.iter().rev().find(|m| m.id == *id))
             .and_then(|m| m.media.clone())
@@ -838,7 +602,7 @@ impl Wpui {
             open_path(file);
             return;
         }
-        if let Some(m) = self.store.media_mut(chat, id) {
+        if let Some(m) = self.session.store.media_mut(chat, id) {
             m.unavailable = false; // a click is a retry
         }
         if self.start_download(chat, id, &media) {
@@ -868,13 +632,13 @@ impl Wpui {
             self.conversation = None;
             return;
         };
-        let Some(chat) = self.store.get(&jid) else { return };
+        let Some(chat) = self.session.store.get(&jid) else { return };
         let same_chat = self.conversation.as_ref().is_some_and(|c| c.jid == jid);
         if same_chat && !self.conversation_dirty && !self.jump_to_latest {
             return;
         }
         self.conversation_dirty = false;
-        let rows = message_rows(chat, &self.downloading, &self.store);
+        let rows = message_rows(chat, &self.downloading, &self.session.store);
         self.auto_download(&jid);
 
         match &mut self.conversation {
@@ -913,7 +677,7 @@ impl Wpui {
 
     fn open_chat(&mut self, jid: Jid, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_composing();
-        let Some(chat) = self.store.get_mut(&jid) else { return };
+        let Some(chat) = self.session.store.get_mut(&jid) else { return };
         let receipts = chat.unread_receipts();
         chat.unread = 0;
         let name = chat.display_name();
@@ -936,32 +700,6 @@ impl Wpui {
             .update(cx, |c, cx| c.set_placeholder(format!("Message {name}"), window, cx));
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         self.schedule_save(cx);
-        cx.notify();
-    }
-
-    fn apply_typing(
-        &mut self,
-        chat: Jid,
-        sender: Jid,
-        typing: bool,
-        recording: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(c) = self.store.get_mut(&chat) else { return };
-        c.set_typing(sender.clone(), typing, recording);
-        let key = (chat.clone(), sender.clone());
-        self.typing_timeouts.remove(&key);
-        if typing {
-            let task = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(TYPING_TTL).await;
-                this.update(cx, |this, cx| {
-                    this.apply_typing(chat, sender, false, false, cx);
-                })
-                .ok();
-            });
-            self.typing_timeouts.insert(key, task);
-        }
-        self.chat_rows_dirty = true;
         cx.notify();
     }
 
@@ -993,7 +731,7 @@ impl Wpui {
     }
 
     fn quote_target(&self, chat: &Jid, id: &MessageId) -> Option<QuoteTarget> {
-        let m = self.store.message(chat, id)?;
+        let m = self.session.store.message(chat, id)?;
         Some(QuoteTarget {
             id: m.id.clone(),
             from_me: m.from_me,
@@ -1009,11 +747,11 @@ impl Wpui {
         } else {
             match &target.sender_jid {
                 Some(jid) => {
-                    let s = self.store.sender_name(jid, None);
+                    let s = self.session.store.sender_name(jid, None);
                     (s.name, sender_color(&s.key))
                 }
                 None => (
-                    self.store.get(chat).map(|c| c.display_name()).unwrap_or_default(),
+                    self.session.store.get(chat).map(|c| c.display_name()).unwrap_or_default(),
                     theme::accent_dark(),
                 ),
             }
@@ -1027,13 +765,13 @@ impl Wpui {
     fn react(&mut self, chat: &Jid, id: &MessageId, emoji: &str, cx: &mut Context<Self>) {
         let Some(target) = self.quote_target(chat, id) else { return };
         let current = self
-            .store
+            .session.store
             .message(chat, id)
             .and_then(|m| m.reactions.iter().find(|r| r.sender == Reactor::Me).map(|r| r.emoji.clone()));
         let emoji = if current.as_deref() == Some(emoji) { String::new() } else { emoji.to_string() };
         self.reaction_picker.borrow_mut().take();
         // Show it straight away; the server echo is idempotent.
-        self.store.apply_reaction(chat, id, &Reactor::Me, &emoji);
+        self.session.store.apply_reaction(chat, id, &Reactor::Me, &emoji);
         self.wa.send(WaCommand::React { chat: chat.clone(), target, emoji });
         self.conversation_dirty = true;
         self.schedule_save(cx);
@@ -1049,17 +787,17 @@ impl Wpui {
     /// messages, for everyone.
     fn delete_message(&mut self, chat: &Jid, id: &MessageId, everyone: bool, cx: &mut Context<Self>) {
         self.reaction_picker.borrow_mut().take();
-        let Some(m) = self.store.message(chat, id).cloned() else { return };
+        let Some(m) = self.session.store.message(chat, id).cloned() else { return };
         // Not yet on the server: nothing to tell anyone, just drop it.
         let sent = !m.id.as_str().starts_with("local-");
         if everyone && sent {
-            self.store.mark_deleted(chat, id);
+            self.session.store.mark_deleted(chat, id);
             self.wa.send(WaCommand::DeleteForEveryone { chat: chat.clone(), id: id.clone() });
         } else {
             if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()).filter(|_| !m.from_me) {
                 let _ = std::fs::remove_file(file);
             }
-            self.store.remove_message(chat, id);
+            self.session.store.remove_message(chat, id);
             if sent {
                 self.wa.send(WaCommand::DeleteForMe {
                     chat: chat.clone(),
@@ -1094,7 +832,7 @@ impl Wpui {
     }
 
     fn toggle_quick_reaction(&mut self, emoji: &str, cx: &mut Context<Self>) {
-        if !self.store.toggle_quick_reaction(emoji) {
+        if !self.session.store.toggle_quick_reaction(emoji) {
             self.show_notice(format!("The quick bar holds 1 to {} emoji", crate::emoji::MAX_QUICK), cx);
         }
         self.schedule_save(cx);
@@ -1171,7 +909,7 @@ impl Wpui {
             };
             let this_caption = caption.take();
             let this_quote = quote.take();
-            self.store.add_local(
+            self.session.store.add_local(
                 &jid,
                 Message {
                     id: local_id.clone(),
@@ -1236,7 +974,7 @@ impl Wpui {
         };
         // A few at a time: a burst of downloads trips WhatsApp's rate limit.
         let mut budget = 24;
-        for (chat, id, media) in self.store.saved_media(kind) {
+        for (chat, id, media) in self.session.store.saved_media(kind) {
             match media.file.as_ref().filter(|f| f.exists()) {
                 None if !media.unavailable && budget > 0 => {
                     if !self.downloading.contains(&(chat.clone(), id.clone())) {
@@ -1270,7 +1008,7 @@ impl Wpui {
                 .await;
             if let Some(path) = made {
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(media) = this.store.media_mut(&chat, &id) {
+                    if let Some(media) = this.session.store.media_mut(&chat, &id) {
                         media.thumbnail = Some(path);
                     }
                     this.conversation_dirty = true;
@@ -1291,7 +1029,7 @@ impl Wpui {
         let mut echo = media.clone();
         echo.caption = None;
         echo.unavailable = false;
-        self.store.add_local(
+        self.session.store.add_local(
             &jid,
             Message {
                 id: local_id.clone(),
@@ -1327,7 +1065,7 @@ impl Wpui {
         self.next_local_id += 1;
         let local_id = MessageId::new(format!("local-{}-{}", data::now(), self.next_local_id));
         let quote = self.replying.take().filter(|r| r.chat == jid).map(|r| r.target);
-        self.store.add_local(
+        self.session.store.add_local(
             &jid,
             Message {
                 id: local_id.clone(),
@@ -1362,7 +1100,7 @@ impl Wpui {
     // ----------------------------------------------------------- onboarding
 
     fn render_onboarding(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (step, body): (usize, AnyElement) = match &self.link {
+        let (step, body): (usize, AnyElement) = match &self.session.link {
             Link::Syncing(sync) => (2, self.render_sync_step(sync, cx).into_any_element()),
             _ => (1, self.render_qr_step().into_any_element()),
         };
@@ -1402,7 +1140,7 @@ impl Wpui {
     }
 
     fn render_qr_step(&self) -> impl IntoElement {
-        let qr: AnyElement = match &self.link {
+        let qr: AnyElement = match &self.session.link {
             Link::Qr { modules, width } => {
                 // Fit the code in ~300px whatever its version (module count).
                 let cell = px((300. / *width as f32).floor().max(3.));
@@ -1495,7 +1233,7 @@ impl Wpui {
     }
 
     fn render_sync_step(&self, sync: &SyncProgress, cx: &mut Context<Self>) -> impl IntoElement {
-        let (chats, messages) = self.store.stats();
+        let (chats, messages) = self.session.store.stats();
         // WhatsApp only sometimes reports progress; otherwise ease towards 90%
         // so the bar shows activity without claiming to be done.
         let fraction = match sync.percent {
@@ -1566,13 +1304,13 @@ impl Wpui {
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.chat_rows.clone();
-        let total_unread = self.store.total_unread();
-        let status: Option<(&str, Rgba)> = match self.connection {
+        let total_unread = self.session.store.total_unread();
+        let status: Option<(&str, Rgba)> = match self.session.connection {
             Connection::Online => None,
             Connection::Connecting => Some(("Connecting…", theme::text_secondary())),
             Connection::Offline => Some(("Offline, reconnecting…", rgb(0xc2410c))),
         };
-        let has_any_chat = self.store.has_chats();
+        let has_any_chat = self.session.store.has_chats();
         let selected = self.selected.clone();
         let view = cx.entity().downgrade();
 
@@ -1703,7 +1441,7 @@ impl Wpui {
     /// Bottom of the sidebar: who's signed in, and log out.
     fn render_account_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Just "You": the number and full name stay off screen.
-        let (name, _phone, picture) = self.store.profile();
+        let (name, _phone, picture) = self.session.store.profile();
         let initials: String = name
             .unwrap_or_else(|| "You".into())
             .split_whitespace()
@@ -1814,7 +1552,7 @@ impl Wpui {
     // --------------------------------------------------------- conversation
 
     fn render_conversation(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
-        let typing = self.store.typing_label(chat);
+        let typing = self.session.store.typing_label(chat);
         let status: SharedString = if chat.is_group() {
             "Group".into()
         } else if let Some(phone) = chat.jid.phone() {
@@ -1830,7 +1568,7 @@ impl Wpui {
                 let view = cx.entity().downgrade();
                 let picker = self.reaction_picker.clone();
                 let quick: Rc<Vec<SharedString>> =
-                    Rc::new(self.store.quick_reactions().into_iter().map(SharedString::from).collect());
+                    Rc::new(self.session.store.quick_reactions().into_iter().map(SharedString::from).collect());
                 // Only rows near the viewport are built and measured.
                 let gifs = self.gif_players.clone();
                 list(conversation.list.clone(), move |ix, window, _| {
@@ -2055,7 +1793,7 @@ impl Wpui {
     /// Your GIFs or stickers, gathered from every chat, as a tappable grid.
     fn render_saved_media_grid(&self, cx: &mut Context<Self>) -> AnyElement {
         let kind = if self.composer_tab == ComposerTab::Gifs { MediaKind::Gif } else { MediaKind::Sticker };
-        let items = self.store.saved_media(kind);
+        let items = self.session.store.saved_media(kind);
         if items.is_empty() {
             return div()
                 .h(px(300.))
@@ -2148,7 +1886,7 @@ impl Wpui {
             _ => return None,
         };
         let customizing = picker.as_ref().is_some_and(|p| p.mode == PickerMode::Customize);
-        let quick: Vec<SharedString> = self.store.quick_reactions().into_iter().map(SharedString::from).collect();
+        let quick: Vec<SharedString> = self.session.store.quick_reactions().into_iter().map(SharedString::from).collect();
         // The message being reacted to; none while picking emoji to type.
         let target: Option<MessageId> = picker.map(|p| p.id);
         let header = div()
@@ -2378,11 +2116,11 @@ impl Render for Wpui {
             .text_color(theme::text_primary())
             .bg(theme::sidebar_bg());
 
-        if !matches!(self.link, Link::Linked) {
+        if !matches!(self.session.link, Link::Linked) {
             return root.child(self.render_onboarding(cx));
         }
 
-        let main: AnyElement = match self.selected.as_ref().and_then(|jid| self.store.get(jid)) {
+        let main: AnyElement = match self.selected.as_ref().and_then(|jid| self.session.store.get(jid)) {
             Some(chat) => self.render_conversation(chat, cx).into_any_element(),
             None => self.render_empty_state().into_any_element(),
         };
@@ -2410,6 +2148,14 @@ impl Render for Wpui {
 }
 
 // ------------------------------------------------------------------ helpers
+
+fn notify_prefs(settings: &crate::settings::Settings) -> NotifyPrefs {
+    NotifyPrefs {
+        enabled: settings.notifications,
+        preview: settings.notification_preview,
+        sound: settings.notification_sound,
+    }
+}
 
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_string()

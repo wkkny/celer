@@ -124,7 +124,7 @@ impl Wpui {
             let who = if m.from_me {
                 "You".to_string()
             } else if let Some(jid) = &m.sender_jid {
-                self.store.sender_name(jid, m.sender_name.as_deref()).name
+                self.session.store.sender_name(jid, m.sender_name.as_deref()).name
             } else {
                 chat.display_name()
             };
@@ -146,7 +146,7 @@ impl Wpui {
         if !self.links_panel {
             return None;
         }
-        let chat = self.selected.as_ref().and_then(|j| self.store.get(j))?;
+        let chat = self.selected.as_ref().and_then(|j| self.session.store.get(j))?;
         let links = self.shared_links(chat);
         let count = links.len();
         let rows = Rc::new(links);

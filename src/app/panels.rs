@@ -66,7 +66,7 @@ impl Wpui {
 
     /// Opens (creating if needed) a one-to-one chat.
     pub(super) fn start_chat(&mut self, jid: Jid, window: &mut Window, cx: &mut Context<Self>) {
-        self.store.ensure_chat(&jid);
+        self.session.store.ensure_chat(&jid);
         self.set_sidebar(SidebarMode::Chats, window, cx);
         self.chat_rows_dirty = true;
         self.open_chat(jid, window, cx);
@@ -277,7 +277,7 @@ impl Wpui {
                 .into_any_element();
         }
 
-        let contacts = self.store.contact_list(&query);
+        let contacts = self.session.store.contact_list(&query);
         let picking = !matches!(mode, SidebarMode::NewChat);
         let rows: Vec<AnyElement> = {
             let mut rows = Vec::new();
@@ -401,7 +401,7 @@ impl Wpui {
     // ---------------------------------------------------------- group info
 
     pub(super) fn render_group_panel(&self, panel: &GroupPanel, cx: &mut Context<Self>) -> AnyElement {
-        let chat = self.store.get(&panel.jid);
+        let chat = self.session.store.get(&panel.jid);
         let body: AnyElement = match &panel.info {
             None => div()
                 .p_6()
@@ -533,11 +533,11 @@ impl Wpui {
         // Members
         let jid = info.jid.clone();
         let mut members = info.members.clone();
-        members.sort_by_key(|m| (!self.store.is_me(&m.jid), !m.admin));
+        members.sort_by_key(|m| (!self.session.store.is_me(&m.jid), !m.admin));
         let member_rows = members.into_iter().map(|m| {
             let who = m.phone.clone().unwrap_or_else(|| m.jid.clone());
-            let is_me = self.store.is_me(&m.jid) || m.phone.as_ref().is_some_and(|p| self.store.is_me(p));
-            let name = if is_me { "You".to_string() } else { self.store.sender_name(&who, None).name };
+            let is_me = self.session.store.is_me(&m.jid) || m.phone.as_ref().is_some_and(|p| self.session.store.is_me(p));
+            let name = if is_me { "You".to_string() } else { self.session.store.sender_name(&who, None).name };
             let show_tools = me_admin && !is_me && !m.creator;
             let row_group = SharedString::from(format!("m-{}", m.jid));
             let target = m.jid.clone();
@@ -551,7 +551,7 @@ impl Wpui {
                 .px_6()
                 .py_2()
                 .hover(|s| s.bg(theme::row_hover()))
-                .child(initials_avatar(&initials_of(&name), sender_color(&self.store.canonical(&who)), 36.))
+                .child(initials_avatar(&initials_of(&name), sender_color(&self.session.store.canonical(&who)), 36.))
                 .child(
                     div()
                         .flex()

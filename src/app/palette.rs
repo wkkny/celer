@@ -69,7 +69,7 @@ impl Wpui {
 
         // Chats and groups: recent first; everything when the query is empty.
         let chats: Vec<Jid> = self
-            .store
+            .session.store
             .sorted()
             .into_iter()
             .filter(|c| !c.messages.is_empty() || c.is_group())
@@ -87,10 +87,10 @@ impl Wpui {
         if !query.is_empty() {
             // People you haven't chatted with yet.
             results.extend(
-                self.store
+                self.session.store
                     .contact_list(&query)
                     .into_iter()
-                    .filter(|(jid, _)| !known.contains(jid) && self.store.get(jid).is_none_or(|c| c.messages.is_empty()))
+                    .filter(|(jid, _)| !known.contains(jid) && self.session.store.get(jid).is_none_or(|c| c.messages.is_empty()))
                     .take(5)
                     .map(|(jid, name)| PaletteItem::Contact { jid, name }),
             );
@@ -99,7 +99,7 @@ impl Wpui {
         if query.chars().count() >= 2 {
             // Message text, newest first.
             let mut hits: Vec<PaletteItem> = Vec::new();
-            for chat in self.store.sorted() {
+            for chat in self.session.store.sorted() {
                 for m in chat.messages.iter().rev() {
                     if m.text.to_lowercase().contains(&query) {
                         hits.push(PaletteItem::Message {
@@ -381,7 +381,7 @@ impl Wpui {
     fn palette_row_data(&self, item: &PaletteItem) -> RowData {
         match item {
             PaletteItem::Chat { jid } => {
-                let chat = self.store.get(jid);
+                let chat = self.session.store.get(jid);
                 let last = chat.and_then(|c| c.messages.last());
                 RowData {
                     title: chat.map(|c| c.display_name()).unwrap_or_default().into(),
@@ -401,12 +401,12 @@ impl Wpui {
                 avatar: None,
             },
             PaletteItem::Message { chat, snippet, timestamp, id } => {
-                let c = self.store.get(chat);
-                let from = self.store.message(chat, id).map(|m| {
+                let c = self.session.store.get(chat);
+                let from = self.session.store.message(chat, id).map(|m| {
                     if m.from_me {
                         "You".to_string()
                     } else if let Some(s) = &m.sender_jid {
-                        self.store.sender_name(s, m.sender_name.as_deref()).name
+                        self.session.store.sender_name(s, m.sender_name.as_deref()).name
                     } else {
                         c.map(|c| c.display_name()).unwrap_or_default()
                     }
