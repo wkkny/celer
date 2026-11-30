@@ -1,7 +1,7 @@
 //! The main WPUI window: chat list on the left, conversation on the right,
 //! or the QR link screen when no WhatsApp account is linked yet.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -29,7 +29,7 @@ use panels::{GroupPanel, SidebarMode};
 use viewer::Viewer;
 
 use crate::data::{self, Store};
-use crate::domain::session::{Connection, Ctx, Effect, Link, NotifyPrefs, Session, SyncProgress};
+use crate::domain::session::{Connection, ConversationRevision, Ctx, Effect, Link, NotifyPrefs, Session, SyncProgress};
 use crate::domain::model::{Chat, Delivery, Jid, Media, MediaKind, Message, MessageId, Quote, Reactor};
 use crate::icons::{Icon, icon};
 use crate::fields::{self, area, line};
@@ -47,8 +47,6 @@ enum Filter {
     Groups,
 }
 
-/// Drop a peer's typing indicator if they go quiet this long.
-const TYPING_TTL: Duration = Duration::from_secs(15);
 /// Tell WhatsApp we've paused after this long without keystrokes.
 const COMPOSING_IDLE: Duration = Duration::from_secs(3);
 
@@ -62,15 +60,13 @@ pub struct Wpui {
     composer: Entity<TextareaState>,
     /// Chat list rows, rebuilt only when chats, filter or search change.
     chat_rows: Rc<Vec<ChatRow>>,
-    chat_rows_dirty: bool,
+    /// What `chat_rows` was built from; `None` forces a rebuild.
+    chat_rows_key: Option<ChatListKey>,
     chat_list_scroll: UniformListScrollHandle,
     /// The open conversation's rows and virtualized list state.
     conversation: Option<ConversationView>,
-    conversation_dirty: bool,
     /// Scroll the conversation to the newest message on the next render.
     jump_to_latest: bool,
-    /// Media downloads in flight, as (chat, message id).
-    downloading: HashSet<(Jid, MessageId)>,
     /// Videos whose first-frame preview is being (or was) made.
     previews_requested: HashSet<(Jid, MessageId)>,
     /// Downloads the user clicked on: open them when they land.
@@ -128,8 +124,8 @@ pub struct Wpui {
     save_pending: bool,
     /// "Log out" was clicked once and is waiting for a confirming click.
     confirm_logout: bool,
-    /// Expiry tasks for inbound typing indicators, keyed by (chat, sender).
-    typing_timeouts: HashMap<(Jid, Jid), Task<()>>,
+    /// Sleeps until the session's next deadline, then ticks it.
+    wake: Option<(Instant, Task<()>)>,
     /// The chat we've sent "composing" to and not yet "paused".
     composing: Option<Jid>,
     /// Clears outbound composing after the composer goes idle.
@@ -188,7 +184,6 @@ impl Wpui {
             }),
             cx.subscribe_in(&search, window, |this, search, event, window, cx| match event {
                 FieldEvent::Change => {
-                    this.chat_rows_dirty = true;
                     cx.notify();
                 }
                 FieldEvent::PressEnter { secondary: false, shift: false } => {
@@ -262,12 +257,10 @@ impl Wpui {
             search,
             composer,
             chat_rows: Rc::new(Vec::new()),
-            chat_rows_dirty: true,
+            chat_rows_key: None,
             chat_list_scroll: UniformListScrollHandle::new(),
             conversation: None,
-            conversation_dirty: true,
             jump_to_latest: false,
-            downloading: HashSet::new(),
             open_when_downloaded: HashSet::new(),
             previews_requested: HashSet::new(),
             playing: Rc::new(RefCell::new(None)),
@@ -305,7 +298,7 @@ impl Wpui {
             next_local_id: 0,
             save_pending: false,
             confirm_logout: false,
-            typing_timeouts: HashMap::new(),
+            wake: None,
             composing: None,
             composing_pause: None,
             _events: events_task,
@@ -316,14 +309,48 @@ impl Wpui {
     // ------------------------------------------------------------ whatsapp
 
     fn handle_wa_event(&mut self, event: WaEvent, cx: &mut Context<Self>) {
-        let ctx = Ctx {
+        let effects = self.session.apply(event, &self.ctx(cx));
+        self.run_effects(effects, cx);
+    }
+
+    /// What the session needs to know about the screen and the clock.
+    fn ctx(&self, cx: &App) -> Ctx {
+        Ctx {
             selected: self.selected.clone(),
             focused: cx.active_window().is_some(),
             now: data::now(),
             at: Instant::now(),
-        };
-        let effects = self.session.apply(event, &ctx);
+        }
+    }
+
+    /// Lets the session do whatever has come due (typing expiry, sync timeout).
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let effects = self.session.tick(&self.ctx(cx));
         self.run_effects(effects, cx);
+    }
+
+    /// Keeps one timer armed for the session's next deadline. While the sync
+    /// screen is up it also wakes every second to move the progress bar.
+    fn arm_wake(&mut self, cx: &mut Context<Self>) {
+        let mut due = self.session.next_deadline();
+        if matches!(self.session.link, Link::Syncing(_)) {
+            let repaint = Instant::now() + Duration::from_secs(1);
+            due = Some(due.map_or(repaint, |d| d.min(repaint)));
+        }
+        let Some(due) = due else { return };
+        // An earlier wake is fine: ticking early is harmless and re-arms.
+        if self.wake.as_ref().is_some_and(|(armed, _)| *armed <= due) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(due.saturating_duration_since(Instant::now())).await;
+            this.update(cx, |this, cx| {
+                this.wake = None;
+                this.tick(cx);
+            })
+            .ok();
+        });
+        self.wake = Some((due, task));
     }
 
     /// Carries out what the session decided.
@@ -350,27 +377,7 @@ impl Wpui {
                     self.selected = Some(chat);
                     self.jump_to_latest = true;
                 }
-                Effect::WatchSync => self.watch_sync(cx),
-                Effect::ExpireTypingLater { chat, sender } => {
-                    let key = (chat.clone(), sender.clone());
-                    let task = cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(TYPING_TTL).await;
-                        this.update(cx, |this, cx| {
-                            let stopped = WaEvent::Typing { chat, sender, typing: false, recording: false };
-                            this.handle_wa_event(stopped, cx);
-                        })
-                        .ok();
-                    });
-                    self.typing_timeouts.insert(key, task);
-                }
-                Effect::CancelTypingExpiry { chat, sender } => {
-                    self.typing_timeouts.remove(&(chat, sender));
-                }
-                Effect::Redraw { chat_list, conversation } => {
-                    self.chat_rows_dirty |= chat_list;
-                    self.conversation_dirty |= conversation;
-                    cx.notify();
-                }
+                Effect::Redraw => cx.notify(),
                 Effect::NumberChecked { number, jid } => {
                     if self.pending_number.as_deref() == Some(number.as_str()) {
                         self.pending_number = None;
@@ -399,9 +406,7 @@ impl Wpui {
                     }
                 }
                 Effect::MediaReady { chat, id, path, needs_preview } => {
-                    let key = (chat.clone(), id.clone());
-                    self.downloading.remove(&key);
-                    let open = self.open_when_downloaded.remove(&key);
+                    let open = self.open_when_downloaded.remove(&(chat.clone(), id.clone()));
                     if let Some(file) = path.clone() {
                         if needs_preview {
                             self.make_video_preview(chat.clone(), id.clone(), file, cx);
@@ -414,6 +419,7 @@ impl Wpui {
                 }
             }
         }
+        self.arm_wake(cx);
     }
 
     /// Keeps the Dock badge in step with the unread total.
@@ -421,29 +427,6 @@ impl Wpui {
         if let Some(Effect::Badge(unread)) = self.session.badge() {
             notify::set_badge(unread);
         }
-    }
-
-    /// While on the sync screen, moves on to the chat list once history has
-    /// stopped arriving (WhatsApp doesn't always say when it's done).
-    fn watch_sync(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let keep_going = this.update(cx, |this, cx| {
-                    let Some(done) = this.session.sync_finished(Instant::now()) else { return false };
-                    if done {
-                        this.finish_sync(cx);
-                    } else {
-                        cx.notify(); // keep the progress bar moving
-                    }
-                    !done
-                });
-                if !keep_going.unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     fn finish_sync(&mut self, cx: &mut Context<Self>) {
@@ -507,11 +490,17 @@ impl Wpui {
 
     /// Rebuilds the chat list rows if chats, the filter or the search changed.
     fn refresh_chat_rows(&mut self, cx: &App) {
-        if !self.chat_rows_dirty {
+        let query = fields::value(&self.search, cx).to_lowercase();
+        let key = ChatListKey {
+            store: self.session.list_revision(),
+            filter: self.filter,
+            query: query.clone(),
+            selected: self.selected.clone(),
+        };
+        if self.chat_rows_key.as_ref() == Some(&key) {
             return;
         }
-        self.chat_rows_dirty = false;
-        let query = fields::value(&self.search, cx).to_lowercase();
+        self.chat_rows_key = Some(key);
         let rows = self
             .session.store
             .sorted()
@@ -558,7 +547,7 @@ impl Wpui {
 
     fn start_download(&mut self, chat: &Jid, id: &MessageId, media: &Media) -> bool {
         let Some(source) = media.source.clone() else { return false };
-        if !self.downloading.insert((chat.clone(), id.clone())) {
+        if !self.session.begin_download(chat, id) {
             return true; // already on its way
         }
         self.wa.send(WaCommand::Download {
@@ -568,7 +557,6 @@ impl Wpui {
             source,
             dest: data::media_file_path(chat, id, media),
         });
-        self.conversation_dirty = true;
         true
     }
 
@@ -633,12 +621,12 @@ impl Wpui {
             return;
         };
         let Some(chat) = self.session.store.get(&jid) else { return };
-        let same_chat = self.conversation.as_ref().is_some_and(|c| c.jid == jid);
-        if same_chat && !self.conversation_dirty && !self.jump_to_latest {
+        let rev = self.session.conversation_revision(&jid);
+        let fresh = self.conversation.as_ref().is_some_and(|c| c.jid == jid && c.rev == rev);
+        if fresh && !self.jump_to_latest {
             return;
         }
-        self.conversation_dirty = false;
-        let rows = message_rows(chat, &self.downloading, &self.session.store);
+        let rows = message_rows(chat, self.session.downloading(), &self.session.store);
         self.auto_download(&jid);
 
         match &mut self.conversation {
@@ -654,12 +642,13 @@ impl Wpui {
                     view.list.splice(first_change..old_len, rows.len() - first_change);
                 }
                 view.rows = Rc::new(rows);
+                view.rev = rev;
             }
             _ => {
                 // Bottom alignment starts at the newest message and stays
                 // pinned there as messages arrive, unless the user scrolls up.
                 let list = ListState::new(rows.len(), ListAlignment::Bottom, px(1000.));
-                self.conversation = Some(ConversationView { jid, rows: Rc::new(rows), list });
+                self.conversation = Some(ConversationView { jid, rev, rows: Rc::new(rows), list });
             }
         }
         if std::mem::take(&mut self.jump_to_latest)
@@ -693,7 +682,6 @@ impl Wpui {
             self.group_panel = None;
         }
         self.selected = Some(jid);
-        self.chat_rows_dirty = true;
         self.jump_to_latest = true;
         fields::clear_area(&self.composer, window, cx);
         self.composer
@@ -773,7 +761,6 @@ impl Wpui {
         // Show it straight away; the server echo is idempotent.
         self.session.store.apply_reaction(chat, id, &Reactor::Me, &emoji);
         self.wa.send(WaCommand::React { chat: chat.clone(), target, emoji });
-        self.conversation_dirty = true;
         self.schedule_save(cx);
         cx.notify();
     }
@@ -808,8 +795,6 @@ impl Wpui {
                 });
             }
         }
-        self.conversation_dirty = true;
-        self.chat_rows_dirty = true;
         self.schedule_save(cx);
         cx.notify();
     }
@@ -957,8 +942,6 @@ impl Wpui {
         }
         self.stop_composing();
         fields::clear_area(&self.composer, window, cx);
-        self.chat_rows_dirty = true;
-        self.conversation_dirty = true;
         self.jump_to_latest = true;
         self.schedule_save(cx);
         cx.notify();
@@ -977,7 +960,7 @@ impl Wpui {
         for (chat, id, media) in self.session.store.saved_media(kind) {
             match media.file.as_ref().filter(|f| f.exists()) {
                 None if !media.unavailable && budget > 0 => {
-                    if !self.downloading.contains(&(chat.clone(), id.clone())) {
+                    if !self.session.is_downloading(&chat, &id) {
                         budget -= 1;
                     }
                     self.start_download(&chat, &id, &media);
@@ -1011,7 +994,6 @@ impl Wpui {
                     if let Some(media) = this.session.store.media_mut(&chat, &id) {
                         media.thumbnail = Some(path);
                     }
-                    this.conversation_dirty = true;
                     this.schedule_save(cx);
                     cx.notify();
                 });
@@ -1049,8 +1031,6 @@ impl Wpui {
         );
         self.wa.send(WaCommand::SendSaved { chat: jid, local_id, media });
         self.composer_emoji = false;
-        self.chat_rows_dirty = true;
-        self.conversation_dirty = true;
         self.jump_to_latest = true;
         self.schedule_save(cx);
         cx.notify();
@@ -1090,8 +1070,6 @@ impl Wpui {
         self.wa.send(WaCommand::Send { chat: jid, local_id, text, quote });
         self.stop_composing();
         fields::clear_area(&self.composer, window, cx);
-        self.chat_rows_dirty = true;
-        self.conversation_dirty = true;
         self.jump_to_latest = true;
         self.schedule_save(cx);
         cx.notify();
@@ -1543,7 +1521,6 @@ impl Wpui {
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.filter = filter;
-                this.chat_rows_dirty = true;
                 this.chat_list_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
                 cx.notify();
             }))
@@ -2340,8 +2317,19 @@ struct Playing {
 
 struct ConversationView {
     jid: Jid,
+    /// What `rows` were built from.
+    rev: ConversationRevision,
     rows: Rc<Vec<MessageRow>>,
     list: ListState,
+}
+
+/// Everything the chat list rows are built from.
+#[derive(PartialEq)]
+struct ChatListKey {
+    store: u64,
+    filter: Filter,
+    query: String,
+    selected: Option<Jid>,
 }
 
 struct ChatRow {

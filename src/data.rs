@@ -221,6 +221,24 @@ pub struct Store {
     /// The emoji in the quick reaction bar, in order (empty: defaults).
     #[serde(default)]
     quick_reactions: Vec<String>,
+    /// Change counters for the UI's caches; never saved. See `revision`.
+    #[serde(skip)]
+    revs: Revisions,
+}
+
+/// How many times parts of the store have changed. Bumped by every mutating
+/// method, so callers never have to remember to mark anything dirty.
+#[derive(Clone, Debug, Default)]
+struct Revisions {
+    /// Any change at all.
+    any: u64,
+    /// Per chat (canonical JID): its messages, unread count, typing, name, picture…
+    chats: HashMap<Jid, u64>,
+    /// Things every conversation can show: names, aliases, our own ids/profile,
+    /// quick reactions. Also bumped by changes to all chats at once.
+    shared: u64,
+    /// Any chat's or contact's profile picture.
+    avatars: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -483,11 +501,62 @@ impl Store {
         self.chats.get(jid)
     }
 
+    /// Bumped by every change to the store.
+    pub fn revision(&self) -> u64 {
+        self.revs.any
+    }
+
+    /// Bumped by every change to this chat (or to all chats at once).
+    pub fn chat_revision(&self, jid: &Jid) -> u64 {
+        let canon = self.canonical(jid);
+        self.revs.chats.get(&canon).copied().unwrap_or(0) + self.revs.shared
+    }
+
+    /// Bumped by changes every conversation can show (see `Revisions::shared`).
+    pub fn shared_revision(&self) -> u64 {
+        self.revs.shared
+    }
+
+    /// Bumped by any profile-picture change.
+    pub fn avatar_revision(&self) -> u64 {
+        self.revs.avatars
+    }
+
+    fn touch_chat(&mut self, jid: &Jid) {
+        self.revs.any += 1;
+        let canon = self.canonical(jid);
+        *self.revs.chats.entry(canon).or_insert(0) += 1;
+    }
+
+    /// Forgets everything (we were logged out) while keeping the change
+    /// counters climbing, so no cache built before can look current again.
+    pub fn reset(&mut self) {
+        let revs = std::mem::take(&mut self.revs);
+        *self = Store { revs, ..Store::default() };
+        self.touch_shared();
+        self.touch_avatars();
+    }
+
+    fn touch_shared(&mut self) {
+        self.revs.any += 1;
+        self.revs.shared += 1;
+    }
+
+    fn touch_avatars(&mut self) {
+        self.revs.any += 1;
+        self.revs.avatars += 1;
+    }
+
     pub fn get_mut(&mut self, jid: &Jid) -> Option<&mut Chat> {
+        if !self.chats.contains_key(jid) {
+            return None;
+        }
+        self.touch_chat(jid);
         self.chats.get_mut(jid)
     }
 
     fn entry(&mut self, jid: &Jid) -> &mut Chat {
+        self.touch_chat(jid);
         self.chats.entry(jid.clone()).or_insert_with(|| Chat::new(jid.clone()))
     }
 
@@ -512,6 +581,11 @@ impl Store {
     }
 
     pub fn set_avatar(&mut self, jid: &Jid, path: Option<PathBuf>) {
+        if !self.chats.contains_key(jid) {
+            return;
+        }
+        self.touch_chat(jid);
+        self.touch_avatars();
         if let Some(chat) = self.chats.get_mut(jid) {
             chat.avatar = path;
             chat.avatar_checked = now();
@@ -600,6 +674,7 @@ impl Store {
     }
 
     pub fn forget_downloads(&mut self) {
+        self.touch_shared();
         for chat in self.chats.values_mut() {
             for m in &mut chat.messages {
                 if let Some(media) = &mut m.media {
@@ -611,6 +686,8 @@ impl Store {
 
     /// Forgets cached profile pictures so they're fetched again.
     pub fn forget_avatars(&mut self) {
+        self.touch_shared();
+        self.touch_avatars();
         for chat in self.chats.values_mut() {
             chat.avatar = None;
             chat.avatar_checked = 0;
@@ -665,9 +742,17 @@ impl Store {
             && !h.chat.is_group()
         {
             let key = self.canonical(&h.chat);
-            let contact = self.contacts.entry(key).or_default();
-            if contact.push.as_deref().is_none_or(|n| !is_real_name(n)) {
-                contact.push = Some(name.to_string());
+            let learned = {
+                let contact = self.contacts.entry(key).or_default();
+                if contact.push.as_deref().is_none_or(|n| !is_real_name(n)) {
+                    contact.push = Some(name.to_string());
+                    true
+                } else {
+                    false
+                }
+            };
+            if learned {
+                self.touch_shared();
             }
         }
         let chat = self.entry(&h.chat);
@@ -703,14 +788,17 @@ impl Store {
             quick.push(emoji.to_string());
         }
         self.quick_reactions = quick;
+        self.touch_shared();
         true
     }
 
     pub fn set_profile(&mut self, name: String, avatar: Option<PathBuf>) {
+        self.touch_shared();
         if !name.trim().is_empty() {
             self.me_name = Some(name);
         }
         if avatar.is_some() {
+            self.touch_avatars();
             self.me_avatar = avatar;
         }
     }
@@ -722,6 +810,7 @@ impl Store {
     }
 
     pub fn set_me(&mut self, jids: Vec<Jid>) {
+        self.touch_shared();
         self.me = jids.into_iter().map(|j| j.bare()).collect();
     }
 
@@ -737,6 +826,10 @@ impl Store {
     }
 
     pub fn add_aliases(&mut self, pairs: Vec<(Jid, Jid)>) {
+        if pairs.is_empty() {
+            return;
+        }
+        self.touch_shared();
         for (lid, pn) in pairs {
             let (lid, pn) = (lid.bare(), pn.bare());
             // Names learnt under the private id move over to the number.
@@ -745,7 +838,12 @@ impl Store {
                 entry.saved = better_name(entry.saved.take(), contact.saved);
                 entry.push = better_name(entry.push.take(), contact.push);
             }
-            self.aliases.insert(lid, pn);
+            let touches_chat = self.chats.contains_key(&lid) || self.chats.contains_key(&pn);
+            self.aliases.insert(lid, pn.clone());
+            // After the alias is stored, both JIDs share the phone canonical.
+            if touches_chat {
+                self.touch_chat(&pn);
+            }
         }
     }
 
@@ -753,6 +851,7 @@ impl Store {
         if !is_real_name(name) {
             return;
         }
+        self.touch_shared();
         let key = self.canonical(jid);
         self.contacts.entry(key).or_default().push = Some(name.to_string());
     }
@@ -806,6 +905,10 @@ impl Store {
     }
 
     pub fn set_names(&mut self, kind: NameKind, names: Vec<(Jid, String)>) {
+        if names.is_empty() {
+            return;
+        }
+        self.touch_shared();
         for (jid, name) in names {
             if !is_real_name(&name) && !jid.is_group() {
                 continue;
@@ -835,14 +938,20 @@ impl Store {
     }
 
     pub fn set_delivery(&mut self, jid: &Jid, ids: &[MessageId], delivery: Delivery) -> bool {
-        let Some(chat) = self.chats.get_mut(jid) else { return false };
-        let mut changed = false;
-        for m in chat.messages.iter_mut().filter(|m| m.from_me && ids.contains(&m.id)) {
-            // Receipts can arrive out of order; never downgrade.
-            if rank(delivery) > rank(m.delivery) {
-                m.delivery = delivery;
-                changed = true;
+        let changed = {
+            let Some(chat) = self.chats.get_mut(jid) else { return false };
+            let mut changed = false;
+            for m in chat.messages.iter_mut().filter(|m| m.from_me && ids.contains(&m.id)) {
+                // Receipts can arrive out of order; never downgrade.
+                if rank(delivery) > rank(m.delivery) {
+                    m.delivery = delivery;
+                    changed = true;
+                }
             }
+            changed
+        };
+        if changed {
+            self.touch_chat(jid);
         }
         changed
     }
@@ -853,71 +962,91 @@ impl Store {
             Reactor::Me => Reactor::Me,
             Reactor::Member(j) => Reactor::Member(self.canonical(j)),
         };
-        let Some(message) = self
-            .chats
-            .get_mut(chat)
-            .and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *target))
-        else {
-            return false;
-        };
-        message.reactions.retain(|r| r.sender != sender);
-        if !emoji.is_empty() {
-            message.reactions.push(Reaction { sender, emoji: emoji.to_string() });
+        {
+            let Some(message) = self
+                .chats
+                .get_mut(chat)
+                .and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *target))
+            else {
+                return false;
+            };
+            message.reactions.retain(|r| r.sender != sender);
+            if !emoji.is_empty() {
+                message.reactions.push(Reaction { sender, emoji: emoji.to_string() });
+            }
         }
+        self.touch_chat(chat);
         true
     }
 
     /// "Delete for everyone": keep a placeholder, drop everything else
     /// (including any downloaded file).
     pub fn mark_deleted(&mut self, chat: &Jid, id: &MessageId) -> bool {
-        let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *id)) else {
-            return false;
-        };
-        if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()) {
-            let _ = std::fs::remove_file(file);
+        {
+            let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *id)) else {
+                return false;
+            };
+            if let Some(file) = m.media.as_ref().and_then(|media| media.file.clone()) {
+                let _ = std::fs::remove_file(file);
+            }
+            if let Some(thumb) = m.media.as_ref().and_then(|media| media.thumbnail.clone()) {
+                let _ = std::fs::remove_file(thumb);
+            }
+            m.deleted = true;
+            m.text.clear();
+            m.media = None;
+            m.link = None;
+            m.quote = None;
+            m.reactions.clear();
         }
-        if let Some(thumb) = m.media.as_ref().and_then(|media| media.thumbnail.clone()) {
-            let _ = std::fs::remove_file(thumb);
-        }
-        m.deleted = true;
-        m.text.clear();
-        m.media = None;
-        m.link = None;
-        m.quote = None;
-        m.reactions.clear();
+        self.touch_chat(chat);
         true
     }
 
     /// "Delete for me" elsewhere: the message disappears entirely.
     pub fn remove_message(&mut self, chat: &Jid, id: &MessageId) -> bool {
-        let Some(c) = self.chats.get_mut(chat) else { return false };
-        let before = c.messages.len();
-        c.messages.retain(|m| m.id != *id);
-        c.messages.len() != before
+        let changed = {
+            let Some(c) = self.chats.get_mut(chat) else { return false };
+            let before = c.messages.len();
+            c.messages.retain(|m| m.id != *id);
+            c.messages.len() != before
+        };
+        if changed {
+            self.touch_chat(chat);
+        }
+        changed
     }
 
     pub fn edit_message(&mut self, chat: &Jid, id: &MessageId, text: String) -> bool {
-        let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *id)) else {
-            return false;
-        };
-        if m.deleted {
-            return false;
+        {
+            let Some(m) = self.chats.get_mut(chat).and_then(|c| c.messages.iter_mut().rev().find(|m| m.id == *id)) else {
+                return false;
+            };
+            if m.deleted {
+                return false;
+            }
+            match &mut m.media {
+                Some(media) => media.caption = Some(text.clone()),
+                None => m.link = None,
+            }
+            m.text = text;
+            m.edited = true;
         }
-        match &mut m.media {
-            Some(media) => media.caption = Some(text.clone()),
-            None => m.link = None,
-        }
-        m.text = text;
-        m.edited = true;
+        self.touch_chat(chat);
         true
     }
 
     pub fn clear_chat(&mut self, chat: &Jid, delete: bool) {
         if delete {
-            self.chats.remove(chat);
-        } else if let Some(c) = self.chats.get_mut(chat) {
-            c.messages.clear();
-            c.unread = 0;
+            if self.chats.remove(chat).is_some() {
+                self.touch_chat(chat);
+            }
+        } else if self.chats.contains_key(chat) {
+            self.touch_chat(chat);
+            if let Some(c) = self.chats.get_mut(chat) {
+                c.messages.clear();
+                c.unread = 0;
+            }
         }
     }
 
@@ -926,6 +1055,11 @@ impl Store {
     }
 
     pub fn media_mut(&mut self, jid: &Jid, id: &MessageId) -> Option<&mut Media> {
+        self.chats
+            .get(jid)
+            .and_then(|c| c.messages.iter().rev().find(|m| m.id == *id))
+            .and_then(|m| m.media.as_ref())?;
+        self.touch_chat(jid);
         self.chats
             .get_mut(jid)?
             .messages
@@ -937,25 +1071,41 @@ impl Store {
     }
 
     pub fn confirm_sent(&mut self, jid: &Jid, local_id: &MessageId, id: MessageId) {
-        if let Some(m) = self
-            .chats
-            .get_mut(jid)
-            .and_then(|c| c.messages.iter_mut().find(|m| m.id == *local_id))
-        {
-            m.id = id;
-            if m.delivery == Delivery::Pending {
-                m.delivery = Delivery::Sent;
+        let found = {
+            if let Some(m) = self
+                .chats
+                .get_mut(jid)
+                .and_then(|c| c.messages.iter_mut().find(|m| m.id == *local_id))
+            {
+                m.id = id;
+                if m.delivery == Delivery::Pending {
+                    m.delivery = Delivery::Sent;
+                }
+                true
+            } else {
+                false
             }
+        };
+        if found {
+            self.touch_chat(jid);
         }
     }
 
     pub fn fail_sent(&mut self, jid: &Jid, local_id: &MessageId) {
-        if let Some(m) = self
-            .chats
-            .get_mut(jid)
-            .and_then(|c| c.messages.iter_mut().find(|m| m.id == *local_id))
-        {
-            m.delivery = Delivery::Failed;
+        let found = {
+            if let Some(m) = self
+                .chats
+                .get_mut(jid)
+                .and_then(|c| c.messages.iter_mut().find(|m| m.id == *local_id))
+            {
+                m.delivery = Delivery::Failed;
+                true
+            } else {
+                false
+            }
+        };
+        if found {
+            self.touch_chat(jid);
         }
     }
 }
@@ -1601,5 +1751,116 @@ mod tests {
         }
         // Ephemeral typing must not persist.
         assert!(loaded.get(&chat_id).unwrap().typing.is_empty());
+        // Revision counters are #[serde(skip)] and start fresh after load.
+        assert_eq!(loaded.revision(), 0);
+        assert_eq!(loaded.shared_revision(), 0);
+        assert_eq!(loaded.avatar_revision(), 0);
+        assert_eq!(loaded.chat_revision(&chat_id), 0);
     }
+
+    // --- revision counters ---
+
+    #[test]
+    fn revision_bumps_on_add_live() {
+        let mut store = Store::default();
+        assert_eq!(store.revision(), 0);
+        store.add_live(wa_msg("a@s.whatsapp.net", "1", "hi", 1, false), false);
+        assert!(store.revision() > 0);
+    }
+
+    #[test]
+    fn chat_revision_isolated_per_chat() {
+        let mut store = Store::default();
+        let a = jid("a@s.whatsapp.net");
+        let b = jid("b@s.whatsapp.net");
+        store.add_live(wa_msg(a.as_str(), "1", "a", 1, false), false);
+        store.add_live(wa_msg(b.as_str(), "1", "b", 1, false), false);
+        let rev_a = store.chat_revision(&a);
+        let rev_b = store.chat_revision(&b);
+        store.add_live(wa_msg(a.as_str(), "2", "a2", 2, false), false);
+        assert!(store.chat_revision(&a) > rev_a);
+        assert_eq!(store.chat_revision(&b), rev_b);
+    }
+
+    #[test]
+    fn shared_bump_raises_every_chat_revision() {
+        let mut store = Store::default();
+        let a = jid("a@s.whatsapp.net");
+        let b = jid("b@s.whatsapp.net");
+        store.add_live(wa_msg(a.as_str(), "1", "a", 1, false), false);
+        store.add_live(wa_msg(b.as_str(), "1", "b", 1, false), false);
+        let rev_a = store.chat_revision(&a);
+        let rev_b = store.chat_revision(&b);
+        let shared = store.shared_revision();
+        store.set_names(NameKind::Saved, vec![(a.clone(), "Ann".into())]);
+        assert!(store.shared_revision() > shared);
+        assert!(store.chat_revision(&a) > rev_a);
+        assert!(store.chat_revision(&b) > rev_b);
+    }
+
+    #[test]
+    fn set_avatar_bumps_avatar_revision() {
+        let mut store = Store::default();
+        let id = jid("a@s.whatsapp.net");
+        store.ensure_chat(&id);
+        let before = store.avatar_revision();
+        store.set_avatar(&id, Some(PathBuf::from("/tmp/x.jpg")));
+        assert!(store.avatar_revision() > before);
+        assert!(store.chat_revision(&id) > 0);
+    }
+
+    #[test]
+    fn get_mut_bumps_chat_revision() {
+        let mut store = Store::default();
+        let id = jid("a@s.whatsapp.net");
+        store.ensure_chat(&id);
+        let before = store.chat_revision(&id);
+        let rev = store.revision();
+        store.get_mut(&id).unwrap().unread = 3;
+        assert!(store.revision() > rev);
+        assert!(store.chat_revision(&id) > before);
+    }
+
+    #[test]
+    fn reaction_bumps_only_that_chat() {
+        let mut store = Store::default();
+        let a = jid("a@s.whatsapp.net");
+        let b = jid("b@s.whatsapp.net");
+        store.add_local(&a, msg("m", "hi", 1, false));
+        store.add_local(&b, msg("m", "hi", 1, false));
+        let rev_a = store.chat_revision(&a);
+        let rev_b = store.chat_revision(&b);
+        assert!(store.apply_reaction(&a, &mid("m"), &Reactor::Me, "👍"));
+        assert!(store.chat_revision(&a) > rev_a);
+        assert_eq!(store.chat_revision(&b), rev_b);
+    }
+
+    #[test]
+    fn reset_empties_but_revisions_keep_climbing() {
+        let mut store = Store::default();
+        let chat = Jid::new("a@s.whatsapp.net");
+        store.add_live(wa_msg(chat.as_str(), "1", "x", 10, false), false);
+        let (any, rev) = (store.revision(), store.chat_revision(&chat));
+        store.reset();
+        assert!(store.get(&chat).is_none());
+        assert!(store.revision() > any);
+        assert!(store.chat_revision(&chat) > rev);
+    }
+
+
+    #[test]
+    fn deleting_or_editing_bumps_only_that_chat() {
+        let mut store = Store::default();
+        let (a, b) = (Jid::new("a@s.whatsapp.net"), Jid::new("b@s.whatsapp.net"));
+        store.add_live(wa_msg(a.as_str(), "1", "x", 10, false), false);
+        store.add_live(wa_msg(b.as_str(), "2", "y", 20, false), false);
+        let (ra, rb) = (store.chat_revision(&a), store.chat_revision(&b));
+        assert!(store.mark_deleted(&a, &MessageId::new("1")));
+        assert!(store.chat_revision(&a) > ra);
+        assert_eq!(store.chat_revision(&b), rb);
+        let rb = store.chat_revision(&b);
+        assert!(store.edit_message(&b, &MessageId::new("2"), "z".into()));
+        assert!(store.chat_revision(&b) > rb);
+    }
+
 }

@@ -88,7 +88,7 @@ impl Wpui {
         if before != (self.settings.theme_id.clone(), self.settings.follow_system) {
             // Cached rows hold some colours; rebuild them.
             self.conversation = None;
-            self.chat_rows_dirty = true;
+            self.chat_rows_key = None;
         }
         cx.notify();
     }
@@ -177,7 +177,6 @@ impl Wpui {
         let _ = std::fs::remove_dir_all(data::data_dir().join("avatars"));
         self.session.store.forget_avatars();
         self.session.reset_avatar_requests();
-        self.chat_rows_dirty = true;
         self.schedule_save(cx);
         self.request_avatars();
         self.show_notice("Profile pictures will be downloaded again", cx);

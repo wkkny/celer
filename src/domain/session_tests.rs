@@ -1,10 +1,12 @@
-//! Characterization tests for `Session`: they pin down what
-//! `Wpui::handle_wa_event` did before it moved here.
+//! Tests for `Session`: event rules, deadlines/ticking, downloads and
+//! revision tracking.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::domain::model::{Delivery, Media, MediaKind, MediaSource, NameKind, WaMessage};
+use crate::domain::model::{
+    Delivery, HistoryChat, Media, MediaKind, MediaSource, NameKind, Reactor, WaMessage,
+};
 
 use super::*;
 
@@ -88,11 +90,8 @@ fn media(kind: MediaKind) -> Media {
     }
 }
 
-fn last_redraw(effects: &[Effect]) -> Option<(bool, bool)> {
-    match effects.last() {
-        Some(Effect::Redraw { chat_list, conversation }) => Some((*chat_list, *conversation)),
-        _ => None,
-    }
+fn ends_with_redraw(effects: &[Effect]) -> bool {
+    matches!(effects.last(), Some(Effect::Redraw))
 }
 
 fn find_notify(effects: &[Effect]) -> Option<&Effect> {
@@ -119,10 +118,16 @@ fn ensure_named(store: &mut Store, chat: &str, name: &str) {
     store.ensure_chat(&id);
 }
 
-// --- pairing / sync ---
+// --- pairing / sync / deadlines ---
 
 #[test]
-fn paired_sets_syncing_connecting_and_watch_sync() {
+fn next_deadline_none_when_idle() {
+    let s = session(Store::default(), Link::Linked);
+    assert_eq!(s.next_deadline(), None);
+}
+
+#[test]
+fn paired_sets_syncing_connecting_and_deadline() {
     let at = Instant::now();
     let mut s = session(Store::default(), Link::Starting);
     let effects = s.apply(WaEvent::Paired, &ctx_at(None, false, NOW, at));
@@ -136,8 +141,8 @@ fn paired_sets_syncing_connecting_and_watch_sync() {
         other => panic!("expected Syncing, got {other:?}"),
     }
     assert_eq!(s.connection, Connection::Connecting);
-    assert!(effects.iter().any(|e| matches!(e, Effect::WatchSync)));
-    assert_eq!(last_redraw(&effects), Some((false, false)));
+    assert_eq!(s.next_deadline(), Some(at + SYNC_NO_START));
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
@@ -160,36 +165,17 @@ fn history_progress_100_moves_to_linked() {
     );
 
     assert_eq!(s.link, Link::Linked);
+    assert_eq!(s.next_deadline(), None);
     assert!(has_save(&effects));
-    assert_eq!(last_redraw(&effects), Some((true, true)));
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
-fn sync_finished_none_when_not_syncing() {
-    let s = session(Store::default(), Link::Linked);
-    assert_eq!(s.sync_finished(Instant::now()), None);
-}
-
-#[test]
-fn sync_finished_idle_after_last_chunk() {
+fn sync_leaves_after_sync_idle_via_tick() {
     let started = Instant::now();
-    let last = started;
-    let s = session(
-        Store::default(),
-        Link::Syncing(SyncProgress {
-            started,
-            last_chunk: Some(last),
-            percent: Some(40),
-        }),
-    );
-    assert_eq!(s.sync_finished(last + SYNC_IDLE), Some(false));
-    assert_eq!(s.sync_finished(last + SYNC_IDLE + Duration::from_secs(1)), Some(true));
-}
-
-#[test]
-fn sync_finished_no_chunk_after_45s() {
-    let started = Instant::now();
-    let s = session(
+    let chunk_at = started + Duration::from_secs(2);
+    let chat = "1@s.whatsapp.net";
+    let mut s = session(
         Store::default(),
         Link::Syncing(SyncProgress {
             started,
@@ -197,11 +183,72 @@ fn sync_finished_no_chunk_after_45s() {
             percent: None,
         }),
     );
-    assert_eq!(s.sync_finished(started + SYNC_NO_START), Some(false));
-    assert_eq!(
-        s.sync_finished(started + SYNC_NO_START + Duration::from_secs(1)),
-        Some(true)
+    s.connection = Connection::Online;
+
+    let _ = s.apply(
+        WaEvent::History {
+            chats: vec![HistoryChat {
+                chat: jid(chat),
+                name: Some("Ada".into()),
+                unread: 0,
+                messages: vec![wa_msg(chat, "m1", "hi", NOW - 10, false)],
+            }],
+            progress: Some(40),
+        },
+        &ctx_at(None, false, NOW, chunk_at),
     );
+    assert_eq!(s.next_deadline(), Some(chunk_at + SYNC_IDLE));
+
+    // Just before the deadline: still syncing.
+    let early = s.tick(&ctx_at(
+        None,
+        false,
+        NOW,
+        chunk_at + SYNC_IDLE - Duration::from_millis(1),
+    ));
+    assert!(matches!(s.link, Link::Syncing(_)));
+    assert!(find_wa(&early, |c| matches!(c, WaCommand::FetchAvatars(_))).is_none());
+    assert!(ends_with_redraw(&early));
+
+    // At the deadline: leaves sync and asks for stale avatars since Online.
+    let due = s.tick(&ctx_at(None, false, NOW, chunk_at + SYNC_IDLE));
+    assert_eq!(s.link, Link::Linked);
+    assert_eq!(s.next_deadline(), None);
+    assert!(find_wa(&due, |c| matches!(c, WaCommand::FetchAvatars(_))).is_some());
+    assert!(ends_with_redraw(&due));
+
+    // Ticking again is harmless.
+    let again = s.tick(&ctx_at(None, false, NOW, chunk_at + SYNC_IDLE + Duration::from_secs(5)));
+    assert_eq!(s.link, Link::Linked);
+    assert!(find_wa(&again, |c| matches!(c, WaCommand::FetchAvatars(_))).is_none());
+    assert!(ends_with_redraw(&again));
+}
+
+#[test]
+fn sync_leaves_after_no_start_via_tick() {
+    let started = Instant::now();
+    let mut s = session(
+        Store::default(),
+        Link::Syncing(SyncProgress {
+            started,
+            last_chunk: None,
+            percent: None,
+        }),
+    );
+    assert_eq!(s.next_deadline(), Some(started + SYNC_NO_START));
+
+    let _ = s.tick(&ctx_at(
+        None,
+        false,
+        NOW,
+        started + SYNC_NO_START - Duration::from_millis(1),
+    ));
+    assert!(matches!(s.link, Link::Syncing(_)));
+
+    let effects = s.tick(&ctx_at(None, false, NOW, started + SYNC_NO_START));
+    assert_eq!(s.link, Link::Linked);
+    assert_eq!(s.next_deadline(), None);
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
@@ -215,28 +262,49 @@ fn finish_sync_sets_linked() {
             percent: None,
         }),
     );
-    let _ = s.finish_sync();
+    let effects = s.finish_sync();
     assert_eq!(s.link, Link::Linked);
+    assert_eq!(s.next_deadline(), None);
+    assert!(ends_with_redraw(&effects));
 }
 
 // --- logout ---
 
 #[test]
-fn logged_out_empties_store_and_signed_out() {
+fn logged_out_empties_store_clears_state_and_signed_out() {
+    let chat = "1@s.whatsapp.net";
     let mut store = Store::default();
-    ensure_named(&mut store, "1@s.whatsapp.net", "Ada");
-    store.get_mut(&jid("1@s.whatsapp.net")).unwrap().unread = 3;
+    ensure_named(&mut store, chat, "Ada");
+    store.get_mut(&jid(chat)).unwrap().unread = 3;
 
     let mut s = session(store, Link::Linked);
     s.connection = Connection::Online;
-    let effects = s.apply(WaEvent::LoggedOut, &ctx(Some("1@s.whatsapp.net"), true, NOW));
+    let at = Instant::now();
+    let _ = s.apply(
+        WaEvent::Typing {
+            chat: jid(chat),
+            sender: jid(chat),
+            typing: true,
+            recording: false,
+        },
+        &ctx_at(Some(chat), true, NOW, at),
+    );
+    assert!(s.next_deadline().is_some());
+    assert!(s.begin_download(&jid(chat), &mid("m1")));
+    let downloads_before = s.conversation_revision(&jid(chat)).downloads;
+
+    let effects = s.apply(WaEvent::LoggedOut, &ctx_at(Some(chat), true, NOW, at));
 
     assert!(!s.store.has_chats());
     assert_eq!(s.link, Link::Starting);
     assert_eq!(s.connection, Connection::Connecting);
+    assert_eq!(s.next_deadline(), None);
+    assert!(!s.is_downloading(&jid(chat), &mid("m1")));
+    assert!(s.downloading().is_empty());
+    assert!(s.conversation_revision(&jid(chat)).downloads > downloads_before);
     assert!(effects.iter().any(|e| matches!(e, Effect::SignedOut)));
     assert!(!has_save(&effects));
-    assert_eq!(last_redraw(&effects), Some((true, true)));
+    assert!(ends_with_redraw(&effects));
 }
 
 // --- messages / notify / mark-read ---
@@ -247,6 +315,9 @@ fn open_chat_incoming_marks_read() {
     let mut store = Store::default();
     store.ensure_chat(&jid(chat));
     let mut s = session(store, Link::Linked);
+    let list_before = s.list_revision();
+    let conv_before = s.conversation_revision(&jid(chat));
+
     let mut msg = wa_msg(chat, "m1", "hi", NOW - 5, false);
     msg.sender_jid = Some(jid(chat));
 
@@ -266,19 +337,25 @@ fn open_chat_incoming_marks_read() {
     }
     assert!(find_notify(&effects).is_none());
     assert!(has_save(&effects));
-    assert_eq!(last_redraw(&effects), Some((true, true)));
+    assert_ne!(s.list_revision(), list_before);
+    assert_ne!(s.conversation_revision(&jid(chat)), conv_before);
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
 fn closed_fresh_incoming_notifies() {
     let chat = "1@s.whatsapp.net";
+    let other = "2@s.whatsapp.net";
     let mut store = Store::default();
     ensure_named(&mut store, chat, "Ada");
+    ensure_named(&mut store, other, "Bob");
     let mut s = session(store, Link::Linked);
+    let list_before = s.list_revision();
+    let other_before = s.conversation_revision(&jid(other));
 
     let effects = s.apply(
         WaEvent::Messages(vec![wa_msg(chat, "m1", "hello\nworld", NOW - 5, false)]),
-        &ctx(None, false, NOW),
+        &ctx(Some(other), true, NOW),
     );
 
     match find_notify(&effects).expect("Notify") {
@@ -291,7 +368,9 @@ fn closed_fresh_incoming_notifies() {
         _ => unreachable!(),
     }
     assert!(find_wa(&effects, |c| matches!(c, WaCommand::MarkRead { .. })).is_none());
-    assert_eq!(last_redraw(&effects), Some((true, false)));
+    assert_ne!(s.list_revision(), list_before);
+    assert_eq!(s.conversation_revision(&jid(other)), other_before);
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
@@ -409,6 +488,7 @@ fn selected_unfocused_is_closed_for_notify() {
     let mut store = Store::default();
     ensure_named(&mut store, chat, "Ada");
     let mut s = session(store, Link::Linked);
+    let conv_before = s.conversation_revision(&jid(chat));
 
     let effects = s.apply(
         WaEvent::Messages(vec![wa_msg(chat, "m1", "hi", NOW - 5, false)]),
@@ -417,7 +497,8 @@ fn selected_unfocused_is_closed_for_notify() {
 
     assert!(find_notify(&effects).is_some());
     assert!(find_wa(&effects, |c| matches!(c, WaCommand::MarkRead { .. })).is_none());
-    assert_eq!(last_redraw(&effects), Some((true, true)));
+    assert_ne!(s.conversation_revision(&jid(chat)), conv_before);
+    assert!(ends_with_redraw(&effects));
 }
 
 // --- badge ---
@@ -425,9 +506,11 @@ fn selected_unfocused_is_closed_for_notify() {
 #[test]
 fn first_event_after_new_emits_badge() {
     let mut s = session(Store::default(), Link::Starting);
+    let list_before = s.list_revision();
     let effects = s.apply(WaEvent::Disconnected, &ctx(None, false, NOW));
     assert!(effects.iter().any(|e| matches!(e, Effect::Badge(0))));
-    assert_eq!(last_redraw(&effects), Some((false, false)));
+    assert_eq!(s.list_revision(), list_before);
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
@@ -448,6 +531,8 @@ fn chat_cleared_deleted_selected_closes() {
     let mut store = Store::default();
     store.ensure_chat(&jid(chat));
     let mut s = session(store, Link::Linked);
+    let list_before = s.list_revision();
+    let conv_before = s.conversation_revision(&jid(chat));
 
     let effects = s.apply(
         WaEvent::ChatCleared {
@@ -459,13 +544,16 @@ fn chat_cleared_deleted_selected_closes() {
 
     assert!(effects.iter().any(|e| matches!(e, Effect::CloseChat)));
     assert!(has_save(&effects));
-    assert_eq!(last_redraw(&effects), Some((true, true)));
+    assert_ne!(s.list_revision(), list_before);
+    assert_ne!(s.conversation_revision(&jid(chat)), conv_before);
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
 fn group_created_opens_then_notice() {
     let group = "g@g.us";
     let mut s = session(Store::default(), Link::Linked);
+    let list_before = s.list_revision();
     let effects = s.apply(
         WaEvent::GroupCreated {
             jid: jid(group),
@@ -480,7 +568,8 @@ fn group_created_opens_then_notice() {
         .position(|e| matches!(e, Effect::Notice(t) if t == "Group created"));
     assert!(open.is_some() && notice.is_some());
     assert!(open.unwrap() < notice.unwrap());
-    assert_eq!(last_redraw(&effects), Some((true, true)));
+    assert_ne!(s.list_revision(), list_before);
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
@@ -503,6 +592,7 @@ fn group_left_emits_group_left_then_notice() {
 #[test]
 fn invite_link_copies_then_notice() {
     let mut s = session(Store::default(), Link::Linked);
+    let list_before = s.list_revision();
     let effects = s.apply(
         WaEvent::InviteLink {
             link: "https://chat.whatsapp.com/abc".into(),
@@ -518,7 +608,8 @@ fn invite_link_copies_then_notice() {
         .position(|e| matches!(e, Effect::Notice(t) if t == "Invite link copied"));
     assert!(copy.is_some() && notice.is_some());
     assert!(copy.unwrap() < notice.unwrap());
-    assert_eq!(last_redraw(&effects), Some((false, false)));
+    assert_eq!(s.list_revision(), list_before);
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
@@ -530,6 +621,8 @@ fn send_failed_notice_and_save() {
     let local = wa_msg(chat, "local-1", "hi", NOW - 5, true);
     store.add_live(local, true);
     let mut s = session(store, Link::Linked);
+    let list_before = s.list_revision();
+    let conv_before = s.conversation_revision(&jid(chat));
 
     let effects = s.apply(
         WaEvent::SendFailed {
@@ -544,18 +637,21 @@ fn send_failed_notice_and_save() {
         .iter()
         .any(|e| matches!(e, Effect::Notice(t) if t == "Not sent: timeout")));
     assert!(has_save(&effects));
-    assert_eq!(last_redraw(&effects), Some((true, true)));
+    assert_ne!(s.list_revision(), list_before);
+    assert_ne!(s.conversation_revision(&jid(chat)), conv_before);
+    assert!(ends_with_redraw(&effects));
 }
 
-// --- typing ---
+// --- typing / tick ---
 
 #[test]
-fn typing_known_chat_expires_later() {
+fn typing_known_chat_sets_deadline() {
     let chat = "1@s.whatsapp.net";
     let sender = "2@s.whatsapp.net";
     let mut store = Store::default();
     store.ensure_chat(&jid(chat));
     let mut s = session(store, Link::Linked);
+    let at = Instant::now();
 
     let effects = s.apply(
         WaEvent::Typing {
@@ -564,28 +660,33 @@ fn typing_known_chat_expires_later() {
             typing: true,
             recording: false,
         },
-        &ctx(Some(chat), true, NOW),
+        &ctx_at(Some(chat), true, NOW, at),
     );
 
-    assert!(effects.iter().any(|e| {
-        matches!(
-            e,
-            Effect::ExpireTypingLater { chat: c, sender: s }
-            if c == &jid(chat) && s == &jid(sender)
-        )
-    }));
-    assert!(!effects
-        .iter()
-        .any(|e| matches!(e, Effect::CancelTypingExpiry { .. })));
+    assert_eq!(s.next_deadline(), Some(at + TYPING_TTL));
+    assert_eq!(s.store.get(&jid(chat)).unwrap().typing.len(), 1);
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
-fn typing_stop_cancels_expiry() {
+fn typing_stop_clears_deadline() {
     let chat = "1@s.whatsapp.net";
     let sender = "2@s.whatsapp.net";
     let mut store = Store::default();
     store.ensure_chat(&jid(chat));
     let mut s = session(store, Link::Linked);
+    let at = Instant::now();
+
+    let _ = s.apply(
+        WaEvent::Typing {
+            chat: jid(chat),
+            sender: jid(sender),
+            typing: true,
+            recording: false,
+        },
+        &ctx_at(Some(chat), true, NOW, at),
+    );
+    assert_eq!(s.next_deadline(), Some(at + TYPING_TTL));
 
     let effects = s.apply(
         WaEvent::Typing {
@@ -594,21 +695,18 @@ fn typing_stop_cancels_expiry() {
             typing: false,
             recording: false,
         },
-        &ctx(Some(chat), true, NOW),
+        &ctx_at(Some(chat), true, NOW, at + Duration::from_secs(2)),
     );
 
-    assert!(effects.iter().any(|e| {
-        matches!(
-            e,
-            Effect::CancelTypingExpiry { chat: c, sender: s }
-            if c == &jid(chat) && s == &jid(sender)
-        )
-    }));
+    assert_eq!(s.next_deadline(), None);
+    assert!(s.store.get(&jid(chat)).unwrap().typing.is_empty());
+    assert!(ends_with_redraw(&effects));
 }
 
 #[test]
-fn typing_unknown_chat_no_expiry_effects() {
+fn typing_unknown_chat_sets_no_deadline() {
     let mut s = session(Store::default(), Link::Linked);
+    let at = Instant::now();
     let effects = s.apply(
         WaEvent::Typing {
             chat: jid("missing@s.whatsapp.net"),
@@ -616,15 +714,179 @@ fn typing_unknown_chat_no_expiry_effects() {
             typing: true,
             recording: false,
         },
-        &ctx(None, false, NOW),
+        &ctx_at(None, false, NOW, at),
     );
 
-    assert!(!effects
-        .iter()
-        .any(|e| matches!(e, Effect::ExpireTypingLater { .. } | Effect::CancelTypingExpiry { .. })));
+    assert_eq!(s.next_deadline(), None);
+    assert!(ends_with_redraw(&effects));
 }
 
-// --- media ---
+#[test]
+fn tick_expires_typing_at_deadline_not_before() {
+    let chat = "1@s.whatsapp.net";
+    let sender = "2@s.whatsapp.net";
+    let mut store = Store::default();
+    store.ensure_chat(&jid(chat));
+    let mut s = session(store, Link::Linked);
+    let t0 = Instant::now();
+
+    let _ = s.apply(
+        WaEvent::Typing {
+            chat: jid(chat),
+            sender: jid(sender),
+            typing: true,
+            recording: false,
+        },
+        &ctx_at(Some(chat), true, NOW, t0),
+    );
+    let conv_before_expire = s.conversation_revision(&jid(chat));
+
+    // Just before deadline: indicator remains.
+    let early = s.tick(&ctx_at(
+        Some(chat),
+        true,
+        NOW,
+        t0 + TYPING_TTL - Duration::from_millis(1),
+    ));
+    assert_eq!(s.store.get(&jid(chat)).unwrap().typing.len(), 1);
+    assert_eq!(s.next_deadline(), Some(t0 + TYPING_TTL));
+    assert!(ends_with_redraw(&early));
+
+    // Exactly at deadline: indicator cleared and deadline gone.
+    let due = s.tick(&ctx_at(Some(chat), true, NOW, t0 + TYPING_TTL));
+    assert!(s.store.get(&jid(chat)).unwrap().typing.is_empty());
+    assert_eq!(s.next_deadline(), None);
+    assert_ne!(s.conversation_revision(&jid(chat)), conv_before_expire);
+    assert!(ends_with_redraw(&due));
+}
+
+#[test]
+fn newer_typing_event_pushes_deadline_back() {
+    let chat = "1@s.whatsapp.net";
+    let sender = "2@s.whatsapp.net";
+    let mut store = Store::default();
+    store.ensure_chat(&jid(chat));
+    let mut s = session(store, Link::Linked);
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(5);
+
+    let _ = s.apply(
+        WaEvent::Typing {
+            chat: jid(chat),
+            sender: jid(sender),
+            typing: true,
+            recording: false,
+        },
+        &ctx_at(Some(chat), true, NOW, t0),
+    );
+    assert_eq!(s.next_deadline(), Some(t0 + TYPING_TTL));
+
+    let _ = s.apply(
+        WaEvent::Typing {
+            chat: jid(chat),
+            sender: jid(sender),
+            typing: true,
+            recording: false,
+        },
+        &ctx_at(Some(chat), true, NOW, t1),
+    );
+    assert_eq!(s.next_deadline(), Some(t1 + TYPING_TTL));
+
+    // Old deadline passes: still typing.
+    let _ = s.tick(&ctx_at(Some(chat), true, NOW, t0 + TYPING_TTL));
+    assert_eq!(s.store.get(&jid(chat)).unwrap().typing.len(), 1);
+    assert_eq!(s.next_deadline(), Some(t1 + TYPING_TTL));
+
+    // New deadline arrives: expired.
+    let _ = s.tick(&ctx_at(Some(chat), true, NOW, t1 + TYPING_TTL));
+    assert!(s.store.get(&jid(chat)).unwrap().typing.is_empty());
+    assert_eq!(s.next_deadline(), None);
+}
+
+#[test]
+fn next_deadline_picks_earliest_of_typing_and_sync() {
+    let chat = "1@s.whatsapp.net";
+    let mut store = Store::default();
+    store.ensure_chat(&jid(chat));
+    let t0 = Instant::now();
+    let mut s = session(
+        store,
+        Link::Syncing(SyncProgress {
+            started: t0,
+            last_chunk: None,
+            percent: None,
+        }),
+    );
+    let typing_at = t0 + Duration::from_secs(1);
+    let _ = s.apply(
+        WaEvent::Typing {
+            chat: jid(chat),
+            sender: jid(chat),
+            typing: true,
+            recording: false,
+        },
+        &ctx_at(None, false, NOW, typing_at),
+    );
+    // Typing (t0 + 16s) is earlier than sync no-start (t0 + 45s).
+    assert_eq!(s.next_deadline(), Some(typing_at + TYPING_TTL));
+
+    let _ = s.tick(&ctx_at(None, false, NOW, typing_at + TYPING_TTL));
+    assert_eq!(s.next_deadline(), Some(t0 + SYNC_NO_START));
+}
+
+// --- media / downloads ---
+
+#[test]
+fn begin_download_dedups_and_cleared_by_media_downloaded() {
+    let chat = "1@s.whatsapp.net";
+    let mut store = Store::default();
+    let mut msg = wa_msg(chat, "m1", "Photo", NOW - 5, false);
+    msg.media = Some(media(MediaKind::Image));
+    store.add_live(msg, false);
+    let mut s = session(store, Link::Linked);
+
+    let rev0 = s.conversation_revision(&jid(chat));
+    assert!(!s.is_downloading(&jid(chat), &mid("m1")));
+
+    // First begin_download succeeds and bumps downloads revision.
+    assert!(s.begin_download(&jid(chat), &mid("m1")));
+    assert!(s.is_downloading(&jid(chat), &mid("m1")));
+    assert!(s.downloading().contains(&(jid(chat), mid("m1"))));
+    let rev1 = s.conversation_revision(&jid(chat));
+    assert!(rev1.downloads > rev0.downloads);
+    assert_ne!(rev1, rev0);
+
+    // Second begin_download returns false and does not bump again.
+    assert!(!s.begin_download(&jid(chat), &mid("m1")));
+    let rev2 = s.conversation_revision(&jid(chat));
+    assert_eq!(rev2.downloads, rev1.downloads);
+
+    // MediaDownloaded removes it and bumps downloads revision.
+    let path = PathBuf::from("/tmp/wpui-test-photo.jpg");
+    let _ = s.apply(
+        WaEvent::MediaDownloaded {
+            chat: jid(chat),
+            id: mid("m1"),
+            path: Some(path),
+        },
+        &ctx(Some(chat), true, NOW),
+    );
+    assert!(!s.is_downloading(&jid(chat), &mid("m1")));
+    assert!(s.downloading().is_empty());
+    let rev3 = s.conversation_revision(&jid(chat));
+    assert!(rev3.downloads > rev2.downloads);
+
+    // MediaDownloaded for a message not in downloading does not bump downloads revision.
+    let _ = s.apply(
+        WaEvent::MediaDownloaded {
+            chat: jid(chat),
+            id: mid("m1"),
+            path: None,
+        },
+        &ctx(Some(chat), true, NOW),
+    );
+    assert_eq!(s.conversation_revision(&jid(chat)).downloads, rev3.downloads);
+}
 
 #[test]
 fn media_downloaded_sets_file_and_ready() {
@@ -714,6 +976,87 @@ fn media_downloaded_none_marks_unavailable() {
     }));
 }
 
+// --- revisions ---
+
+#[test]
+fn reaction_in_other_chat_leaves_open_conversation_revision_unchanged() {
+    let open = "1@s.whatsapp.net";
+    let other = "2@s.whatsapp.net";
+    let mut store = Store::default();
+    store.add_live(wa_msg(open, "m1", "hi", NOW - 10, false), true);
+    store.add_live(wa_msg(other, "m2", "yo", NOW - 10, false), false);
+    let mut s = session(store, Link::Linked);
+
+    let open_before = s.conversation_revision(&jid(open));
+    let other_before = s.conversation_revision(&jid(other));
+    let list_before = s.list_revision();
+
+    let _ = s.apply(
+        WaEvent::Reaction {
+            chat: jid(other),
+            target: mid("m2"),
+            sender: Reactor::Member(jid(other)),
+            emoji: "👍".into(),
+        },
+        &ctx(Some(open), true, NOW),
+    );
+
+    assert_eq!(s.conversation_revision(&jid(open)), open_before);
+    assert_ne!(s.conversation_revision(&jid(other)), other_before);
+    assert_ne!(s.list_revision(), list_before);
+}
+
+#[test]
+fn avatar_event_changes_group_revision_but_not_dm() {
+    let dm = "1@s.whatsapp.net";
+    let other_dm = "2@s.whatsapp.net";
+    let group = "g@g.us";
+    let mut store = Store::default();
+    store.ensure_chat(&jid(dm));
+    store.ensure_chat(&jid(other_dm));
+    store.ensure_chat(&jid(group));
+    let mut s = session(store, Link::Linked);
+
+    let dm_before = s.conversation_revision(&jid(dm));
+    let group_before = s.conversation_revision(&jid(group));
+    let list_before = s.list_revision();
+    assert_eq!(dm_before.avatars, 0);
+
+    let _ = s.apply(
+        WaEvent::Avatar {
+            chat: jid(other_dm),
+            path: Some(PathBuf::from("/tmp/wpui-test-avatar.jpg")),
+        },
+        &ctx(Some(dm), true, NOW),
+    );
+
+    let dm_after = s.conversation_revision(&jid(dm));
+    let group_after = s.conversation_revision(&jid(group));
+    assert_eq!(dm_after, dm_before);
+    assert_eq!(dm_after.avatars, 0);
+    assert_ne!(group_after, group_before);
+    assert!(group_after.avatars > group_before.avatars);
+    assert_ne!(s.list_revision(), list_before);
+}
+
+#[test]
+fn names_event_bumps_shared_revision_for_conversations() {
+    let dm = "1@s.whatsapp.net";
+    let mut store = Store::default();
+    store.ensure_chat(&jid(dm));
+    let mut s = session(store, Link::Linked);
+    let before = s.conversation_revision(&jid(dm));
+
+    let _ = s.apply(
+        WaEvent::Names(NameKind::Saved, vec![(jid("9@s.whatsapp.net"), "Zoe".into())]),
+        &ctx(Some(dm), true, NOW),
+    );
+
+    let after = s.conversation_revision(&jid(dm));
+    assert!(after.shared > before.shared);
+    assert_ne!(after, before);
+}
+
 // --- avatars ---
 
 #[test]
@@ -771,7 +1114,7 @@ fn redraw_is_always_last_effect() {
         WaEvent::Notice("hello".into()),
         &ctx(None, false, NOW),
     );
-    assert!(matches!(effects.last(), Some(Effect::Redraw { .. })));
+    assert!(ends_with_redraw(&effects));
     assert!(effects
         .iter()
         .any(|e| matches!(e, Effect::Notice(t) if t == "hello")));

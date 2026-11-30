@@ -5,11 +5,19 @@
 //! never sends, saves, notifies or redraws itself; the UI shell carries the
 //! effects out. That makes every rule here testable with plain values.
 //!
+//! Time is data too: the session keeps its own deadlines (typing indicators
+//! expiring, the sync screen giving up). The shell asks [`Session::next_deadline`],
+//! sleeps until then and calls [`Session::tick`]; no timers live in the view.
+//!
+//! What changed is data as well: the store counts its own changes, and
+//! [`Session::list_revision`] / [`Session::conversation_revision`] tell the
+//! view when a cached chat list or conversation is stale. No dirty flags.
+//!
 //! Known debt until the storage split (step 7): [`Store`] still lives in
 //! `data.rs` next to its SQLite code. The session only uses its in-memory
 //! methods; it must never call `Store::load`, `persist` or `clear`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,6 +31,8 @@ use super::protocol::{GroupInfo, WaCommand, WaEvent};
 pub const SYNC_IDLE: Duration = Duration::from_secs(10);
 /// …or if it never starts at all.
 pub const SYNC_NO_START: Duration = Duration::from_secs(45);
+/// Drop a peer's typing indicator if they go quiet this long.
+pub const TYPING_TTL: Duration = Duration::from_secs(15);
 /// Seconds a message may be old and still raise a notification.
 pub const NOTIFY_FRESH_SECS: i64 = 120;
 
@@ -99,15 +109,9 @@ pub enum Effect {
     CloseChat,
     /// Select this chat and scroll to its newest message.
     OpenChat(Jid),
-    /// Start polling [`Session::sync_finished`] once a second.
-    WatchSync,
-    /// (Re)start the typing-expiry timer for this sender; when it fires the
-    /// shell applies `WaEvent::Typing { typing: false, recording: false, .. }`.
-    ExpireTypingLater { chat: Jid, sender: Jid },
-    /// Cancel that timer (they stopped typing on their own).
-    CancelTypingExpiry { chat: Jid, sender: Jid },
-    /// Cached views to rebuild. Always emitted last; the shell then redraws.
-    Redraw { chat_list: bool, conversation: bool },
+    /// Something on screen may have changed: redraw. Always the last effect.
+    /// (Which cached views are stale is answered by the revisions, not here.)
+    Redraw,
 
     // UI-owned follow-ups: the session has done its part, the shell does the rest.
     /// Answer to a number lookup (the shell checks it is the one it asked about).
@@ -116,7 +120,8 @@ pub enum Effect {
     GroupInfo(GroupInfo),
     /// We left this group: close its panel.
     GroupLeft(Jid),
-    /// A download finished (`path`) or failed (`None`); the store is updated.
+    /// A download finished (`path`) or failed (`None`); the store is updated
+    /// and it is no longer [`Session::is_downloading`].
     /// `needs_preview`: a video/GIF with no thumbnail yet, so make one.
     MediaReady { chat: Jid, id: MessageId, path: Option<PathBuf>, needs_preview: bool },
 }
@@ -130,6 +135,27 @@ pub struct Session {
     avatars_requested: HashSet<Jid>,
     /// Last unread count shown on the Dock (`usize::MAX`: never shown).
     badge: usize,
+    /// When each (chat, sender)'s typing indicator expires.
+    typing_until: HashMap<(Jid, Jid), Instant>,
+    /// Media downloads in flight, as (chat, message id).
+    downloading: HashSet<(Jid, MessageId)>,
+    /// Bumped whenever `downloading` changes (rows show a spinner).
+    downloads_rev: u64,
+}
+
+/// Everything an open conversation's rows are built from. If it equals the
+/// value the rows were built at, the rows are still right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConversationRevision {
+    /// The chat's own messages and fields (`Store::chat_revision`).
+    pub chat: u64,
+    /// Names, aliases and our own ids, which every conversation shows (`Store::shared_revision`).
+    pub shared: u64,
+    /// Profile pictures (`Store::avatar_revision`); always 0 for 1:1 chats,
+    /// whose rows show no pictures, so avatar floods don't rebuild them.
+    pub avatars: u64,
+    /// Downloads started or finished.
+    pub downloads: u64,
 }
 
 impl Session {
@@ -141,48 +167,89 @@ impl Session {
             prefs,
             avatars_requested: HashSet::new(),
             badge: usize::MAX,
+            typing_until: HashMap::new(),
+            downloading: HashSet::new(),
+            downloads_rev: 0,
         }
+    }
+
+    /// The earliest moment [`Session::tick`] has work to do, if any.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.typing_until.values().copied().chain(self.sync_deadline()).min()
+    }
+
+    /// Does whatever has come due by `ctx.at`: expires typing indicators
+    /// (TYPING_TTL after the last "typing" event) and leaves the sync screen
+    /// once history has gone quiet (SYNC_IDLE after the last chunk, or
+    /// SYNC_NO_START after pairing with no chunk), asking for avatars then if
+    /// online. Ends with `badge()` if changed and `Redraw`. Calling it early or
+    /// twice is harmless.
+    pub fn tick(&mut self, ctx: &Ctx) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let mut expired = Vec::new();
+        self.typing_until.retain(|key, &mut deadline| {
+            if deadline <= ctx.at {
+                expired.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for (chat, sender) in expired {
+            if let Some(c) = self.store.get_mut(&chat) {
+                c.set_typing(sender, false, false);
+            }
+        }
+        if self.sync_deadline().is_some_and(|deadline| deadline <= ctx.at) {
+            self.link = Link::Linked;
+            if self.connection == Connection::Online
+                && let Some(effect) = self.request_avatars()
+            {
+                effects.push(effect);
+            }
+        }
+        if let Some(effect) = self.badge() {
+            effects.push(effect);
+        }
+        effects.push(Effect::Redraw);
+        effects
+    }
+
+    /// Revision of the chat list's inputs (any store change).
+    pub fn list_revision(&self) -> u64 {
+        self.store.revision()
+    }
+
+    /// See [`ConversationRevision`].
+    pub fn conversation_revision(&self, chat: &Jid) -> ConversationRevision {
+        ConversationRevision {
+            chat: self.store.chat_revision(chat),
+            shared: self.store.shared_revision(),
+            avatars: if chat.is_group() { self.store.avatar_revision() } else { 0 },
+            downloads: self.downloads_rev,
+        }
+    }
+
+    /// Marks a download as started. `false` if it already was (don't send again).
+    pub fn begin_download(&mut self, chat: &Jid, id: &MessageId) -> bool {
+        let inserted = self.downloading.insert((chat.clone(), id.clone()));
+        if inserted {
+            self.downloads_rev += 1;
+        }
+        inserted
+    }
+
+    pub fn is_downloading(&self, chat: &Jid, id: &MessageId) -> bool {
+        self.downloading.contains(&(chat.clone(), id.clone()))
+    }
+
+    /// All downloads in flight, for building rows.
+    pub fn downloading(&self) -> &HashSet<(Jid, MessageId)> {
+        &self.downloading
     }
 
     /// Handles one event from WhatsApp. See the module docs.
     pub fn apply(&mut self, event: WaEvent, ctx: &Ctx) -> Vec<Effect> {
-        // Work out up front which cached views this event invalidates.
-        let selected = ctx.selected.as_ref();
-        let (chat_list, conversation) = match &event {
-            WaEvent::Qr(_) | WaEvent::Paired | WaEvent::Connected | WaEvent::Disconnected => {
-                (false, false)
-            }
-            WaEvent::Me(_) => (true, true),
-            WaEvent::Deleted { chat, .. }
-            | WaEvent::Edited { chat, .. }
-            | WaEvent::Removed { chat, .. }
-            | WaEvent::ChatCleared { chat, .. } => (true, selected == Some(chat)),
-            WaEvent::Profile { .. } => (false, false),
-            WaEvent::GroupCreated { .. } | WaEvent::GroupLeft { .. } | WaEvent::GroupInfo(_) => {
-                (true, true)
-            }
-            WaEvent::NumberChecked { .. } | WaEvent::Notice(_) | WaEvent::InviteLink { .. } => {
-                (false, false)
-            }
-            WaEvent::Reaction { chat, .. } => (false, selected == Some(chat)),
-            WaEvent::LoggedOut
-            | WaEvent::History { .. }
-            | WaEvent::Names(..)
-            | WaEvent::Aliases(_) => (true, true),
-            WaEvent::Messages(messages) => {
-                (true, messages.iter().any(|m| selected == Some(&m.chat)))
-            }
-            WaEvent::Receipt { chat, .. }
-            | WaEvent::ReadElsewhere { chat }
-            | WaEvent::Sent { chat, .. }
-            | WaEvent::SendFailed { chat, .. }
-            | WaEvent::MediaDownloaded { chat, .. } => (true, selected == Some(chat)),
-            WaEvent::Typing { chat, .. } => (true, selected == Some(chat)),
-            // A member's picture also shows beside their bubbles in an open group.
-            WaEvent::Avatar { chat, .. } => {
-                (true, selected.is_some_and(|s| s == chat || s.is_group()))
-            }
-        };
         // Avatar replies arrive by the hundred; only look for more work on
         // events that can introduce new chats.
         let may_add_chats = matches!(
@@ -210,7 +277,6 @@ impl Session {
                     percent: None,
                 });
                 self.connection = Connection::Connecting;
-                effects.push(Effect::WatchSync);
             }
             WaEvent::Connected => {
                 // A fresh link stays on the sync screen until history lands.
@@ -222,8 +288,11 @@ impl Session {
             WaEvent::Disconnected => self.connection = Connection::Offline,
             WaEvent::LoggedOut => {
                 // Unlinked from the phone: forget this account's chats.
-                self.store = Store::default();
+                self.store.reset();
                 self.avatars_requested.clear();
+                self.typing_until.clear();
+                self.downloading.clear();
+                self.downloads_rev += 1;
                 self.link = Link::Starting;
                 self.connection = Connection::Connecting;
                 effects.push(Effect::SignedOut);
@@ -357,11 +426,11 @@ impl Session {
             WaEvent::Typing { chat, sender, typing, recording } => {
                 if let Some(c) = self.store.get_mut(&chat) {
                     c.set_typing(sender.clone(), typing, recording);
-                    effects.push(if typing {
-                        Effect::ExpireTypingLater { chat, sender }
+                    if typing {
+                        self.typing_until.insert((chat, sender), ctx.at + TYPING_TTL);
                     } else {
-                        Effect::CancelTypingExpiry { chat, sender }
-                    });
+                        self.typing_until.remove(&(chat, sender));
+                    }
                 }
             }
             WaEvent::Avatar { chat, path } => {
@@ -380,6 +449,9 @@ impl Session {
                         }
                         None => media.unavailable = true,
                     }
+                }
+                if self.downloading.remove(&(chat.clone(), id.clone())) {
+                    self.downloads_rev += 1;
                 }
                 effects.push(Effect::MediaReady { chat, id, path, needs_preview });
                 effects.push(Effect::Save);
@@ -405,7 +477,7 @@ impl Session {
         if let Some(effect) = self.badge() {
             effects.push(effect);
         }
-        effects.push(Effect::Redraw { chat_list, conversation });
+        effects.push(Effect::Redraw);
         effects
     }
 
@@ -426,15 +498,12 @@ impl Session {
         self.avatars_requested.clear();
     }
 
-    /// While syncing: has history gone quiet long enough to leave the sync
-    /// screen? `None` when not syncing (stop polling).
-    pub fn sync_finished(&self, at: Instant) -> Option<bool> {
+    fn sync_deadline(&self) -> Option<Instant> {
         let Link::Syncing(sync) = &self.link else { return None };
-        let done = match sync.last_chunk {
-            Some(last) => at.duration_since(last) > SYNC_IDLE,
-            None => at.duration_since(sync.started) > SYNC_NO_START,
-        };
-        Some(done)
+        Some(match sync.last_chunk {
+            Some(last) => last + SYNC_IDLE,
+            None => sync.started + SYNC_NO_START,
+        })
     }
 
     /// Leave the sync screen (timer ran out, or the user skipped it).
@@ -446,7 +515,7 @@ impl Session {
         {
             effects.push(effect);
         }
-        effects.push(Effect::Redraw { chat_list: false, conversation: false });
+        effects.push(Effect::Redraw);
         effects
     }
 

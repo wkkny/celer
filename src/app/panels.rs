@@ -68,7 +68,6 @@ impl Wpui {
     pub(super) fn start_chat(&mut self, jid: Jid, window: &mut Window, cx: &mut Context<Self>) {
         self.session.store.ensure_chat(&jid);
         self.set_sidebar(SidebarMode::Chats, window, cx);
-        self.chat_rows_dirty = true;
         self.open_chat(jid, window, cx);
     }
 

@@ -176,7 +176,7 @@ impl Wpui {
         };
 
         // The picture or video itself.
-        let downloading = self.downloading.contains(&(v.chat.clone(), message.id.clone()));
+        let downloading = self.session.is_downloading(&v.chat, &message.id);
         let is_video = matches!(media.kind, MediaKind::Video | MediaKind::Gif);
         let file = media.file.clone().filter(|f| f.exists());
         let mut stage = div().relative().flex().flex_1().min_h_0().items_center().justify_center().px(px(72.)).py_4();
