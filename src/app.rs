@@ -2729,12 +2729,22 @@ struct SenderLabel {
 }
 
 /// Each group member keeps one colour, like on the phone.
+/// A stable colour per group member.
 fn sender_color(key: &Jid) -> Rgba {
+    palette_color(key.as_str())
+}
+
+/// Senders we can't identify all share one colour.
+fn unknown_sender_color() -> Rgba {
+    palette_color("")
+}
+
+fn palette_color(key: &str) -> Rgba {
     const PALETTE: [u32; 12] = [
         0x1f7aec, 0xc2410c, 0x7c3aed, 0x0f766e, 0xbe185d, 0xa16207, 0x15803d, 0x4338ca,
         0xb91c1c, 0x0369a1, 0x9333ea, 0x047857,
     ];
-    let hash = key.as_str().bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    let hash = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
     rgb(PALETTE[hash as usize % PALETTE.len()])
 }
 
@@ -2858,21 +2868,20 @@ fn message_rows(chat: &Chat, downloading: &HashSet<(Jid, MessageId)>, store: &St
         });
         let sender = (is_group && !m.from_me && first_in_group)
             .then(|| {
-                let sender = match &m.sender_jid {
-                    Some(jid) => store.sender_name(jid, m.sender_name.as_deref()),
-                    None => data::SenderName {
-                        name: m.sender_name.clone().unwrap_or_else(|| "Unknown member".into()),
-                        phone: None,
-                        key: Jid::new(""),
-                    },
+                let (name, phone, key) = match &m.sender_jid {
+                    Some(jid) => {
+                        let sender = store.sender_name(jid, m.sender_name.as_deref());
+                        (sender.name, sender.phone, Some(sender.key))
+                    }
+                    None => (m.sender_name.clone().unwrap_or_else(|| "Unknown member".into()), None, None),
                 };
                 SenderLabel {
-                    color: sender_color(&sender.key),
-                    initials: name_initials(&sender.name).into(),
+                    color: key.as_ref().map_or_else(unknown_sender_color, sender_color),
+                    initials: name_initials(&name).into(),
                     // Members we also have a 1:1 chat with have a cached picture.
-                    avatar: store.get(&sender.key).and_then(|c| c.avatar.clone()),
-                    name: sender.name.into(),
-                    phone: sender.phone.map(Into::into),
+                    avatar: key.as_ref().and_then(|key| store.get(key)).and_then(|c| c.avatar.clone()),
+                    name: name.into(),
+                    phone: phone.map(Into::into),
                 }
             });
         let media = m.media.as_ref().map(|media| {

@@ -25,6 +25,11 @@ impl Jid {
         Self(jid.into())
     }
 
+    /// A person's phone-number address: `15551234567` → `15551234567@s.whatsapp.net`.
+    pub fn from_phone(number: &str) -> Self {
+        Self(format!("{number}@{PHONE_SERVER}"))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -129,6 +134,7 @@ mod tests {
         assert!(person.is_phone() && !person.is_group() && !person.is_lid());
         assert_eq!(person.user(), "15551234567");
         assert_eq!(person.phone().as_deref(), Some("+15551234567"));
+        assert_eq!(Jid::from_phone("15551234567"), person);
 
         let group = Jid::new("120363000@g.us");
         assert!(group.is_group() && group.phone().is_none());

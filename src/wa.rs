@@ -322,7 +322,7 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
             let _ = events.send(event).await;
         }
         WaCommand::CheckNumber(number) => {
-            let jid: Jid = match format!("{number}@s.whatsapp.net").parse() {
+            let jid: Jid = match AppJid::from_phone(&number).as_str().parse() {
                 Ok(jid) => jid,
                 Err(_) => return,
             };
@@ -819,7 +819,7 @@ async fn chat_key(client: &Client, jid: &Jid) -> AppJid {
     if jid.is_lid()
         && let Ok(Some(entry)) = client.get_lid_pn_entry(&jid).await
     {
-        return AppJid::new(format!("{}@s.whatsapp.net", entry.phone_number));
+        return AppJid::from_phone(&entry.phone_number);
     }
     AppJid::new(jid.to_string())
 }
@@ -1452,7 +1452,7 @@ async fn convert_live(client: &Client, info: &MessageInfo, message: &wa::Message
                 .await
                 .ok()
                 .flatten()
-                .map(|e| AppJid::new(format!("{}@s.whatsapp.net", e.phone_number))),
+                .map(|e| AppJid::from_phone(&e.phone_number)),
         }
         .map(|pn| (AppJid::new(src.sender.to_non_ad_string()), pn))
     } else {
@@ -1539,13 +1539,14 @@ async fn convert_history(
             if let Some(r) = message.get_base_message().reaction_message.as_option() {
                 if let Some(target) = r.key.as_option().and_then(|k| k.id.clone()) {
                     let sender = if key.from_me == Some(true) {
-                        Reactor::Me
+                        Some(Reactor::Me)
                     } else {
-                        Reactor::Member(AppJid::new(
-                            key.participant.clone().or_else(|| key.remote_jid.clone()).unwrap_or_default(),
-                        ))
+                        key.participant.clone().or_else(|| key.remote_jid.clone()).map(|jid| Reactor::Member(AppJid::new(jid)))
                     };
-                    late_reactions.push((MessageId::new(target), sender, r.text.clone().unwrap_or_default()));
+                    // A reaction with no known sender can't be shown or replaced; drop it.
+                    if let Some(sender) = sender {
+                        late_reactions.push((MessageId::new(target), sender, r.text.clone().unwrap_or_default()));
+                    }
                 }
                 continue;
             }
