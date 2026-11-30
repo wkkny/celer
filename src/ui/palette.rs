@@ -184,7 +184,8 @@ impl Celer {
             p.selected = ((p.selected as isize + delta).rem_euclid(len)) as usize;
             p.selected
         };
-        self.palette_scroll.scroll_to_item(selected, gpui::ScrollStrategy::Center);
+        let entry = self.palette().map_or(0, |p| entry_of(&p.results, selected));
+        self.palette_scroll.scroll_to_reveal_item(entry);
         cx.notify();
     }
 
@@ -219,34 +220,21 @@ impl Celer {
         let query = crate::ui::fields::value(&self.palette_input, cx);
         let view = cx.entity().downgrade();
 
-        // Section headings go where the kind of result changes.
-        let rows: Rc<Vec<(Option<&'static str>, PaletteItem)>> = Rc::new(
-            p.results
-                .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    let kind = |it: &PaletteItem| match it {
-                        PaletteItem::Chat { .. } => "Chats",
-                        PaletteItem::Contact { .. } => "Start a chat",
-                        PaletteItem::Message { .. } => "Messages",
-                        PaletteItem::Theme { .. } | PaletteItem::FollowSystem => "Color Theme",
-                    };
-                    let heading = (i == 0 || kind(&p.results[i - 1]) != kind(item)).then(|| kind(item));
-                    (heading, item.clone())
-                })
-                .collect(),
-        );
-        let row_data: Rc<Vec<RowData>> = Rc::new(rows.iter().map(|(_, item)| self.palette_row_data(item)).collect());
+        let entries = Rc::new(entries(&p.results));
+        let row_data: Rc<Vec<RowData>> = Rc::new(p.results.iter().map(|item| self.palette_row_data(item)).collect());
         let selected = p.selected;
-        let count = rows.len();
+        if self.palette_scroll.item_count() != entries.len() {
+            self.palette_scroll.reset(entries.len());
+        }
 
-        // Height follows result count (capped), so an empty / short list
-        // doesn't leave a tall empty slab under the rows.
-        const ROW_H: f32 = 80.;
-        const MAX_ROWS: usize = 6;
-        let visible = count.clamp(1, MAX_ROWS);
-        let results_h = px((visible as f32) * ROW_H + 8.);
-        let list_el: AnyElement = if count == 0 {
+        // Height follows the content (capped), so a short list doesn't leave
+        // an empty slab under the rows.
+        const ROW_H: f32 = 56.;
+        const LABEL_H: f32 = 28.;
+        const MAX_H: f32 = 8. * ROW_H + 2. * LABEL_H;
+        let content_h: f32 =
+            entries.iter().map(|e| if matches!(e, Entry::Label(_)) { LABEL_H } else { ROW_H }).sum::<f32>() + 8.;
+        let list_el: AnyElement = if p.results.is_empty() {
             div()
                 .h(px(ROW_H + 8.))
                 .flex()
@@ -257,70 +245,64 @@ impl Celer {
                 .child(if query.trim().is_empty() { "No chats yet" } else { "Nothing found" })
                 .into_any_element()
         } else {
-            let (rows, row_data) = (rows.clone(), row_data.clone());
-            uniform_list("palette", count, move |range, _, _| {
-                range
-                    .map(|ix| {
-                        let (heading, _) = &rows[ix];
-                        let d = &row_data[ix];
-                        let view = view.clone();
-                        div()
-                            .id(("palette-row", ix))
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .h(px(ROW_H))
-                            .justify_end()
-                            .when_some(*heading, |el, h| {
-                                el.child(
+            list(self.palette_scroll.clone(), move |ix, _, _| match entries[ix] {
+                // A section label: its own short line, aligned with row text.
+                Entry::Label(label) => div()
+                    .h(px(LABEL_H))
+                    .flex()
+                    .items_end()
+                    .px_4()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .child(label)
+                    .into_any_element(),
+                Entry::Item(i) => {
+                    let d = &row_data[i];
+                    let view = view.clone();
+                    // The highlight sits 8 px in from the panel edges with
+                    // 2 px between rows, and keeps 12 / 8 px of padding inside.
+                    div()
+                        .id(("palette-row", i))
+                        .h(px(ROW_H))
+                        .px_2()
+                        .py(px(2.))
+                        .child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .when(i == selected, |el| el.bg(theme::accent_soft()))
+                                .when(i != selected, |el| el.hover(|s| s.bg(theme::row_hover())))
+                                .child(avatar_from(d.initials.clone(), d.color, d.avatar.clone(), 32.))
+                                .child(
                                     div()
-                                        .pl_4()
-                                        .pr_4()
-                                        .pt_3()
-                                        .pb_1()
-                                        .text_xs()
-                                        .text_color(theme::text_secondary())
-                                        .child(h),
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(div().truncate().text_sm().child(d.title.clone()))
+                                        .when_some(d.subtitle.clone(), |el, s| {
+                                            el.child(div().truncate().text_xs().text_color(theme::text_secondary()).child(s))
+                                        }),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .mx_2()
-                                    .px_3()
-                                    .when(heading.is_none(), |el| el.mt_2())
-                                    .flex_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .when(ix == selected, |el| el.bg(theme::accent_soft()))
-                                    .when(ix != selected, |el| el.hover(|s| s.bg(theme::row_hover())))
-                                    .child(avatar_from(d.initials.clone(), d.color, d.avatar.clone(), 30.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(div().truncate().text_sm().child(d.title.clone()))
-                                            .when_some(d.subtitle.clone(), |el, s| {
-                                                el.child(div().truncate().text_xs().text_color(theme::text_secondary()).child(s))
-                                            }),
-                                    )
-                                    .when_some(d.trailing.clone(), |el, t| {
-                                        el.child(div().flex_none().text_xs().text_color(theme::text_secondary()).child(t))
-                                    }),
-                            )
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| this.activate_palette(Some(ix), window, cx));
-                            })
-                    })
-                    .collect()
+                                .when_some(d.trailing.clone(), |el, t| {
+                                    el.child(div().flex_none().text_xs().text_color(theme::text_secondary()).child(t))
+                                }),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.activate_palette(Some(i), window, cx));
+                        })
+                        .into_any_element()
+                }
             })
-            .track_scroll(&self.palette_scroll)
-            .h(results_h)
+            .h(px(content_h.min(MAX_H)))
             .into_any_element()
         };
 
@@ -501,7 +483,20 @@ pub(super) struct RowData {
 
 #[cfg(test)]
 mod tests {
-    use super::snippet;
+
+    #[test]
+    fn a_label_starts_each_section() {
+        let chat = |n: &str| PaletteItem::Chat { jid: Jid::new(format!("{n}@s.whatsapp.net")) };
+        let msg = || PaletteItem::Message { chat: Jid::new("a@s.whatsapp.net"), id: MessageId::new("m"), snippet: String::new(), timestamp: 0 };
+        let results = vec![chat("a"), chat("b"), msg()];
+        assert_eq!(
+            entries(&results),
+            vec![Entry::Label("Chats"), Entry::Item(0), Entry::Item(1), Entry::Label("Messages"), Entry::Item(2)]
+        );
+        assert_eq!(entry_of(&results, 2), 4);
+    }
+
+    use super::*;
 
     #[test]
     fn snippet_truncates_and_centers_match() {
@@ -519,4 +514,38 @@ mod tests {
         assert!(!s.contains('\n'));
         assert!(s.contains("world"));
     }
+}
+
+/// One line of the results list: a section label, or a result (its index
+/// into `results`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Entry {
+    Label(&'static str),
+    Item(usize),
+}
+
+fn section(item: &PaletteItem) -> &'static str {
+    match item {
+        PaletteItem::Chat { .. } => "Chats",
+        PaletteItem::Contact { .. } => "Start a chat",
+        PaletteItem::Message { .. } => "Messages",
+        PaletteItem::Theme { .. } | PaletteItem::FollowSystem => "Color Theme",
+    }
+}
+
+/// Results with a label wherever the kind of result changes.
+fn entries(results: &[PaletteItem]) -> Vec<Entry> {
+    let mut out = Vec::with_capacity(results.len() + 3);
+    for (i, item) in results.iter().enumerate() {
+        if i == 0 || section(&results[i - 1]) != section(item) {
+            out.push(Entry::Label(section(item)));
+        }
+        out.push(Entry::Item(i));
+    }
+    out
+}
+
+/// Where result `selected` sits in `entries(results)`.
+fn entry_of(results: &[PaletteItem], selected: usize) -> usize {
+    entries(results).iter().position(|e| *e == Entry::Item(selected)).unwrap_or(0)
 }

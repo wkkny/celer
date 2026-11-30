@@ -106,7 +106,8 @@ pub struct Celer {
     /// Group info or shared links beside the conversation.
     side_panel: Option<SidePanel>,
     palette_input: Entity<InputState>,
-    palette_scroll: UniformListScrollHandle,
+    /// The switcher's results list (section labels and rows of different heights).
+    palette_scroll: ListState,
     /// A message to scroll to once its conversation has been built.
     pending_jump: Option<MessageId>,
     viewer_focus: FocusHandle,
@@ -293,7 +294,7 @@ impl Celer {
             overlay: None,
             side_panel: None,
             palette_input,
-            palette_scroll: UniformListScrollHandle::new(),
+            palette_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
             pending_jump: None,
             viewer_focus: cx.focus_handle(),
             picker_search,
