@@ -1,3 +1,6 @@
+// Colours are written `0xRRGGBB_AA`, which this lint flags.
+#![allow(clippy::unusual_byte_groupings)]
+
 extern crate gpui_kit as gpui;
 
 mod app;

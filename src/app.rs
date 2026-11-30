@@ -1,7 +1,7 @@
 //! The main WPUI window: chat list on the left, conversation on the right,
 //! or the QR link screen when no WhatsApp account is linked yet.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -68,6 +68,10 @@ struct SyncProgress {
 const SYNC_IDLE: Duration = Duration::from_secs(10);
 /// …or if it never starts at all.
 const SYNC_NO_START: Duration = Duration::from_secs(45);
+/// Drop a peer's typing indicator if they go quiet this long.
+const TYPING_TTL: Duration = Duration::from_secs(15);
+/// Tell WhatsApp we've paused after this long without keystrokes.
+const COMPOSING_IDLE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Connection {
@@ -157,6 +161,12 @@ pub struct Wpui {
     avatars_requested: HashSet<String>,
     /// "Log out" was clicked once and is waiting for a confirming click.
     confirm_logout: bool,
+    /// Expiry tasks for inbound typing indicators, keyed by (chat, sender).
+    typing_timeouts: HashMap<(String, String), Task<()>>,
+    /// The chat we've sent "composing" to and not yet "paused".
+    composing: Option<String>,
+    /// Clears outbound composing after the composer goes idle.
+    composing_pause: Option<Task<()>>,
     _events: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -225,7 +235,10 @@ impl Wpui {
                 _ => {}
             }),
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
-                FieldEvent::Change => cx.notify(),
+                FieldEvent::Change => {
+                    this.on_composer_change(cx);
+                    cx.notify();
+                }
                 FieldEvent::PressEnter { secondary: false, shift: false } => this.send_message(window, cx),
                 _ => {}
             }),
@@ -327,6 +340,9 @@ impl Wpui {
             save_pending: false,
             avatars_requested: HashSet::new(),
             confirm_logout: false,
+            typing_timeouts: HashMap::new(),
+            composing: None,
+            composing_pause: None,
             _events: events_task,
             _subscriptions: subscriptions,
         }
@@ -362,7 +378,7 @@ impl Wpui {
             | WaEvent::Sent { chat, .. }
             | WaEvent::SendFailed { chat, .. }
             | WaEvent::MediaDownloaded { chat, .. } => (true, Some(chat.as_str()) == selected),
-            WaEvent::Typing { .. } => (true, false),
+            WaEvent::Typing { chat, .. } => (true, Some(chat.as_str()) == selected),
         };
         // Avatar replies arrive by the hundred; only look for more work on
         // events that can introduce new chats.
@@ -547,10 +563,8 @@ impl Wpui {
                 }
                 self.schedule_save(cx);
             }
-            WaEvent::Typing { chat, typing } => {
-                if let Some(c) = self.store.get_mut(&chat) {
-                    c.typing = typing;
-                }
+            WaEvent::Typing { chat, sender, typing, recording } => {
+                self.apply_typing(chat, sender, typing, recording, cx);
             }
             WaEvent::Avatar { chat, path } => {
                 self.store.set_avatar(&chat, path);
@@ -802,7 +816,7 @@ impl Wpui {
         };
         if media.kind == MediaKind::Location {
             if let (Some(lat), Some(lon)) = (media.latitude, media.longitude) {
-                open_path(&format!("https://maps.apple.com/?ll={lat},{lon}&q={lat},{lon}"));
+                open_path(format!("https://maps.apple.com/?ll={lat},{lon}&q={lat},{lon}"));
             }
             return;
         }
@@ -894,6 +908,7 @@ impl Wpui {
     }
 
     fn open_chat(&mut self, jid: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_composing();
         let Some(chat) = self.store.get_mut(&jid) else { return };
         let receipts = chat.unread_receipts();
         chat.unread = 0;
@@ -918,6 +933,59 @@ impl Wpui {
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    fn apply_typing(
+        &mut self,
+        chat: String,
+        sender: String,
+        typing: bool,
+        recording: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(c) = self.store.get_mut(&chat) else { return };
+        c.set_typing(sender.clone(), typing, recording);
+        let key = (chat.clone(), sender.clone());
+        self.typing_timeouts.remove(&key);
+        if typing {
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(TYPING_TTL).await;
+                this.update(cx, |this, cx| {
+                    this.apply_typing(chat, sender, false, false, cx);
+                })
+                .ok();
+            });
+            self.typing_timeouts.insert(key, task);
+        }
+        self.chat_rows_dirty = true;
+        cx.notify();
+    }
+
+    fn on_composer_change(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.selected.clone() else { return };
+        let empty = fields::area_value_trimmed(&self.composer, cx).is_empty();
+        if empty {
+            self.stop_composing();
+            return;
+        }
+        if self.composing.as_deref() != Some(chat.as_str()) {
+            // The open chat can change without `open_chat` (e.g. a new
+            // group), so pause wherever we were composing before.
+            self.stop_composing();
+            self.wa.send(WaCommand::SetTyping { chat: chat.clone(), typing: true });
+            self.composing = Some(chat);
+        }
+        self.composing_pause = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COMPOSING_IDLE).await;
+            this.update(cx, |this, _| this.stop_composing()).ok();
+        }));
+    }
+
+    fn stop_composing(&mut self) {
+        self.composing_pause.take();
+        if let Some(chat) = self.composing.take() {
+            self.wa.send(WaCommand::SetTyping { chat, typing: false });
+        }
     }
 
     fn quote_target(&self, chat: &str, id: &str) -> Option<QuoteTarget> {
@@ -1145,6 +1213,7 @@ impl Wpui {
                 quote: this_quote,
             });
         }
+        self.stop_composing();
         fields::clear_area(&self.composer, window, cx);
         self.chat_rows_dirty = true;
         self.conversation_dirty = true;
@@ -1277,6 +1346,7 @@ impl Wpui {
             },
         );
         self.wa.send(WaCommand::Send { chat: jid, local_id, text, quote });
+        self.stop_composing();
         fields::clear_area(&self.composer, window, cx);
         self.chat_rows_dirty = true;
         self.conversation_dirty = true;
@@ -1740,8 +1810,9 @@ impl Wpui {
     // --------------------------------------------------------- conversation
 
     fn render_conversation(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
-        let status: SharedString = if chat.typing {
-            "typing…".into()
+        let typing = self.store.typing_label(chat);
+        let status: SharedString = if let Some(label) = &typing {
+            label.clone().into()
         } else if chat.is_group() {
             "Group".into()
         } else if chat.jid.ends_with("@s.whatsapp.net") {
@@ -1749,6 +1820,7 @@ impl Wpui {
         } else {
             SharedString::default()
         };
+        let is_typing = typing.is_some();
         let can_send = !fields::area_value_trimmed(&self.composer, cx).is_empty();
         let messages: AnyElement = match &self.conversation {
             Some(conversation) => {
@@ -1812,7 +1884,7 @@ impl Wpui {
                                 div()
                                     .text_xs()
                                     .truncate()
-                                    .text_color(if chat.typing {
+                                    .text_color(if is_typing {
                                         theme::accent()
                                     } else {
                                         theme::text_secondary()
@@ -2274,6 +2346,15 @@ impl Render for Wpui {
                     cx,
                 );
             }
+            // Placeholder text and text selection follow the WPUI theme.
+            // Only write on change: updating the global re-renders windows.
+            let placeholder: gpui::Hsla = theme::placeholder().into();
+            let selection: gpui::Hsla = theme::selection().into();
+            if cx.theme().muted_foreground != placeholder || cx.theme().selection != selection {
+                let component = Theme::global_mut(cx);
+                component.muted_foreground = placeholder;
+                component.selection = selection;
+            }
         }
         window.set_rem_size(px(self.settings.text_size.rem()));
         self.refresh_chat_rows(cx);
@@ -2491,7 +2572,8 @@ struct ChatRow {
     preview: SharedString,
     time: SharedString,
     unread: usize,
-    typing: bool,
+    /// Live composing label, when someone is typing in this chat.
+    typing: Option<SharedString>,
     last_delivery: Option<Delivery>,
     last_media: Option<MediaKind>,
     initials: SharedString,
@@ -2522,7 +2604,7 @@ impl ChatRow {
             preview: preview.into(),
             time: last.map(|m| data::list_time(m.timestamp)).unwrap_or_default().into(),
             unread: chat.unread,
-            typing: chat.typing,
+            typing: store.typing_label(chat).map(SharedString::from),
             last_delivery: last.filter(|m| m.from_me).map(|m| m.delivery),
             last_media: last.and_then(|m| m.media.as_ref()).map(|m| m.kind),
             initials: chat.initials().into(),
@@ -2532,6 +2614,9 @@ impl ChatRow {
     }
 }
 
+// Nearly every row is a `Bubble`, so boxing it would only add an allocation
+// per row without saving memory.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq)]
 enum MessageRow {
     Date(SharedString),
@@ -3097,7 +3182,7 @@ fn message_row(
                         let _ = view.update(cx, |this, cx| this.set_picker_mode(mode, cx));
                     }
                 };
-                let bar = div()
+                div()
                     .flex()
                     .flex_none()
                     .items_center()
@@ -3131,8 +3216,7 @@ fn message_row(
                             .hover(|s| s.bg(theme::divider()))
                             .child(icon(Icon::Plus, px(16.)).text_color(theme::text_secondary()))
                             .on_click(set_mode(if mode == PickerMode::Quick { PickerMode::All } else { PickerMode::Quick })),
-                    );
-                bar
+                    )
             } else {
                 div()
                     .flex()
@@ -3458,8 +3542,8 @@ fn media_icon(kind: MediaKind) -> Icon {
 fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Wpui>) -> AnyElement {
     let jid = row.jid.clone();
 
-    let preview: AnyElement = if row.typing {
-        div().text_color(theme::accent()).child("typing…").into_any_element()
+    let preview: AnyElement = if let Some(typing) = &row.typing {
+        div().text_color(theme::accent()).child(typing.clone()).into_any_element()
     } else {
         div()
             .flex()

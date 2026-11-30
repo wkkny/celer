@@ -182,27 +182,26 @@ impl Wpui {
         let mut playback = None;
         if is_video
             && let Some(p) = self.playing.borrow_mut().as_mut().filter(|p| p.chat == v.chat && p.id == message.id)
+            && let Some(frame) = p.player.frame()
         {
-            if let Some(frame) = p.player.frame() {
-                let playing = p.player.is_playing();
-                if playing {
-                    window.request_animation_frame();
-                }
-                playback = Some((playing, p.player.progress(), p.player.remaining()));
-                stage = stage.child(
-                    div()
-                        .id("viewer-video")
-                        .tooltip(tip_key("Play / pause", "Space"))
-                        .size_full()
-                        .cursor_pointer()
-                        .child(
-                            gpui::surface(gpui::SurfaceSource::Surface(frame.clone().into()))
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx))),
-                );
+            let playing = p.player.is_playing();
+            if playing {
+                window.request_animation_frame();
             }
+            playback = Some((playing, p.player.progress(), p.player.remaining()));
+            stage = stage.child(
+                div()
+                    .id("viewer-video")
+                    .tooltip(tip_key("Play / pause", "Space"))
+                    .size_full()
+                    .cursor_pointer()
+                    .child(
+                        gpui::surface(gpui::SurfaceSource::Surface(frame.clone().into()))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx))),
+            );
         }
         if playback.is_none() {
             // Full file for photos; thumbnail while a video or photo downloads.

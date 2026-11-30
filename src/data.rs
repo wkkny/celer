@@ -347,8 +347,16 @@ pub struct Chat {
     /// When the profile picture was last checked (unix seconds; 0 = never).
     #[serde(default)]
     pub avatar_checked: i64,
+    /// People currently composing in this chat (ephemeral, not persisted).
     #[serde(skip)]
-    pub typing: bool,
+    pub typing: Vec<TypingWho>,
+}
+
+/// Someone composing (or recording a voice note) in a chat.
+#[derive(Clone, Debug)]
+pub struct TypingWho {
+    pub jid: String,
+    pub recording: bool,
 }
 
 impl Chat {
@@ -361,7 +369,15 @@ impl Chat {
             unread: 0,
             avatar: None,
             avatar_checked: 0,
-            typing: false,
+            typing: Vec::new(),
+        }
+    }
+
+    /// Adds or clears `sender`'s composing state.
+    pub fn set_typing(&mut self, sender: String, typing: bool, recording: bool) {
+        self.typing.retain(|t| t.jid != sender);
+        if typing {
+            self.typing.push(TypingWho { jid: sender, recording });
         }
     }
 
@@ -604,7 +620,7 @@ impl Store {
                     avatar: text_to_path(r.get(4)?),
                     avatar_checked: r.get(5)?,
                     messages: Vec::new(),
-                    typing: false,
+                    typing: Vec::new(),
                 })
             })?;
             for row in rows {
@@ -879,7 +895,7 @@ impl Store {
         {
             chat.push_name = Some(name.clone());
         }
-        chat.typing = false;
+        chat.typing.clear();
         let incoming = !m.from_me;
         let new = chat.insert(m.into());
         if new && incoming && !chat_is_open {
@@ -998,6 +1014,33 @@ impl Store {
         }
         let key = self.canonical(jid);
         self.contacts.entry(key).or_default().push = Some(name.to_string());
+    }
+
+    /// Status-line / list preview for who's composing in `chat`.
+    pub fn typing_label(&self, chat: &Chat) -> Option<String> {
+        if chat.typing.is_empty() {
+            return None;
+        }
+        let recording = chat.typing.iter().any(|t| t.recording);
+        let verb = if recording { "recording…" } else { "typing…" };
+        if !chat.is_group() {
+            return Some(verb.into());
+        }
+        let names: Vec<String> = chat
+            .typing
+            .iter()
+            .map(|t| {
+                let name = self.sender_name(&t.jid, None).name;
+                name.trim_start_matches("~ ").to_string()
+            })
+            .collect();
+        Some(match names.as_slice() {
+            [a] => format!("{a} {verb}"),
+            [a, b] => format!("{a} and {b} {verb}"),
+            [a, b, c] => format!("{a}, {b} and {c} {verb}"),
+            [a, b, rest @ ..] => format!("{a}, {b} and {} others {verb}", rest.len()),
+            [] => verb.into(),
+        })
     }
 
     /// Best label for a group message's sender.

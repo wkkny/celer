@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use whatsapp_rust::async_channel::{self, Receiver, Sender};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::wacore::types::presence::{ChatPresence, ReceiptType};
+use whatsapp_rust::wacore::types::presence::{ChatPresence, ChatPresenceMedia, ReceiptType};
+use whatsapp_rust::ChatStateType;
 use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::data::{self, Delivery, LinkPreview, ME, Media, MediaKind, MediaSource, Quote, Reaction};
@@ -84,7 +85,13 @@ pub enum WaEvent {
     },
     /// We read this chat on another device.
     ReadElsewhere { chat: String },
-    Typing { chat: String, typing: bool },
+    /// `sender` is composing (`typing`) or recording audio in `chat`.
+    Typing {
+        chat: String,
+        sender: String,
+        typing: bool,
+        recording: bool,
+    },
     /// A chat's profile picture was checked: `Some(path)` is the cached image,
     /// `None` means there's no picture (or it's hidden by privacy settings).
     Avatar { chat: String, path: Option<PathBuf> },
@@ -148,6 +155,8 @@ pub enum WaCommand {
     SetPushName(String),
     /// Fetch and decrypt a media file into `dest`.
     Download { chat: String, id: String, kind: MediaKind, source: MediaSource, dest: PathBuf },
+    /// Tell the chat we're composing (`true`) or paused (`false`).
+    SetTyping { chat: String, typing: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -515,6 +524,11 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
+        WaCommand::SetTyping { chat, typing } => {
+            let Ok(jid) = chat.parse::<Jid>() else { return };
+            let state = if typing { ChatStateType::Composing } else { ChatStateType::Paused };
+            let _ = client.chatstate().send(&jid, state).await;
+        }
         WaCommand::MarkRead { chat, messages } => {
             let Ok(chat_jid) = chat.parse::<Jid>() else { return };
             // Group receipts are per sender; DMs go in one batch.
@@ -588,9 +602,12 @@ async fn handle_event(event: &Event, client: &Arc<Client>, events: &Sender<WaEve
             if !wanted_chat(&p.source.chat) {
                 return;
             }
+            let typing = matches!(p.state, ChatPresence::Composing);
             Some(WaEvent::Typing {
                 chat: chat_key(client, &p.source.chat).await,
-                typing: matches!(p.state, ChatPresence::Composing),
+                sender: chat_key(client, &p.source.sender).await,
+                typing,
+                recording: typing && matches!(p.media, ChatPresenceMedia::Audio),
             })
         }
         Event::ContactUpdate(c) => {
@@ -723,9 +740,12 @@ async fn fetch_avatar(client: &Client, chat: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// A JID and a value for it: a name, or another JID for the same person.
+type JidPair = (String, String);
+
 /// Address-book entries the phone sends with the history (when asked):
 /// saved names, plus each contact's private id ↔ number pairing.
-fn inline_contacts(history: &wa::HistorySync) -> (Vec<(String, String)>, Vec<(String, String)>) {
+fn inline_contacts(history: &wa::HistorySync) -> (Vec<JidPair>, Vec<JidPair>) {
     let mut names = Vec::new();
     let mut aliases = Vec::new();
     for c in &history.inline_contacts {
@@ -935,11 +955,10 @@ fn extract(message: &wa::Message, chat: &str, id: &str) -> Option<(String, Optio
             thumbnail: thumb(&loc.jpeg_thumbnail),
             ..base(MediaKind::Location)
         }
-    } else if let Some(contact) = m.contact_message.as_option() {
+    } else {
+        let contact = m.contact_message.as_option()?;
         let name = contact.display_name.clone().unwrap_or_else(|| "Contact".into());
         return Some((format!("Contact: {name}"), None));
-    } else {
-        return None;
     };
 
     let label = match media.kind {

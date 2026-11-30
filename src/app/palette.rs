@@ -21,16 +21,6 @@ pub(super) enum PaletteItem {
     FollowSystem,
 }
 
-impl PaletteItem {
-    fn chat_jid(&self) -> Option<&str> {
-        match self {
-            PaletteItem::Chat { jid } | PaletteItem::Contact { jid, .. } => Some(jid),
-            PaletteItem::Message { chat, .. } => Some(chat),
-            PaletteItem::Theme { .. } | PaletteItem::FollowSystem => None,
-        }
-    }
-}
-
 /// `…text around the match…`, about 70 characters, on one line.
 fn snippet(text: &str, query_lower: &str) -> String {
     let text = text.replace('\n', " ");
@@ -225,7 +215,7 @@ impl Wpui {
         // doesn't leave a tall empty slab under the rows.
         const ROW_H: f32 = 58.;
         const MAX_ROWS: usize = 8;
-        let visible = count.max(1).min(MAX_ROWS);
+        let visible = count.clamp(1, MAX_ROWS);
         let results_h = px((visible as f32) * ROW_H + 8.);
         let list_el: AnyElement = if count == 0 {
             div()
