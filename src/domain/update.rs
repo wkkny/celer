@@ -19,8 +19,8 @@ pub enum Channel {
 }
 
 /// What this binary is. Baked in at compile time from the environment
-/// variables `WPUI_CHANNEL` (`stable`/`dev`), `WPUI_BUILD` (a number) and
-/// `WPUI_COMMIT` (a git sha), which CI sets; a local `cargo build` has none.
+/// variables `CELER_CHANNEL` (`stable`/`dev`), `CELER_BUILD` (a number) and
+/// `CELER_COMMIT` (a git sha), which CI sets; a local `cargo build` has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildInfo {
     pub channel: Channel,
@@ -35,9 +35,9 @@ pub struct BuildInfo {
 impl BuildInfo {
     pub fn current() -> Self {
         Self::from_env(
-            option_env!("WPUI_CHANNEL"),
-            option_env!("WPUI_BUILD"),
-            option_env!("WPUI_COMMIT"),
+            option_env!("CELER_CHANNEL"),
+            option_env!("CELER_BUILD"),
+            option_env!("CELER_COMMIT"),
         )
     }
 
@@ -78,7 +78,7 @@ pub struct Manifest {
     pub build: u64,
     /// Short commit sha.
     pub commit: String,
-    /// Download URL of the zipped `WPUI.app`.
+    /// Download URL of the zipped `Celer.app`.
     pub url: String,
     /// Lowercase hex SHA-256 of that zip.
     pub sha256: String,
@@ -119,7 +119,7 @@ mod tests {
             version: "0.1.0".into(),
             build,
             commit: "1234567".into(),
-            url: "https://example.com/WPUI.zip".into(),
+            url: "https://example.com/Celer.zip".into(),
             sha256: "deadbeef".into(),
         }
     }

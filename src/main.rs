@@ -13,7 +13,7 @@ mod wa;
 
 use gpui::{App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
 
-actions!(wpui, [Quit]);
+actions!(celer, [Quit]);
 
 fn main() {
     gpui_kit::application()
@@ -33,14 +33,14 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(820.), px(520.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("WPUI".into()),
+                        title: Some("Celer".into()),
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(18.), px(24.))),
                     }),
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| ui::Wpui::new(window, cx)),
+                |window, cx| cx.new(|cx| ui::Celer::new(window, cx)),
             )
             .unwrap();
             cx.activate(true);

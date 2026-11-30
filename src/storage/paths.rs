@@ -1,14 +1,32 @@
-//! Filesystem layout under Application Support/wpui.
+//! Filesystem layout under Application Support/celer.
 
 use std::path::PathBuf;
 
 use crate::domain::model::{Jid, Media, MediaKind, MessageId};
 
 pub fn data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let dir = home.join("Library/Application Support/wpui");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let support = home.join("Library/Application Support");
+        let dir = support.join("celer");
+        adopt_legacy_dir(&support.join("wpui"), &dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
+}
+
+/// The app was called WPUI before it was Celer. Move the old data folder
+/// (linked session, chats, media) to the new name so nobody has to link
+/// again. Does nothing once `new` exists.
+fn adopt_legacy_dir(legacy: &std::path::Path, new: &std::path::Path) {
+    if new.exists() || !legacy.is_dir() {
+        return;
+    }
+    if let Err(e) = std::fs::rename(legacy, new) {
+        eprintln!("celer: couldn't move {} to {}: {e}", legacy.display(), new.display());
+    }
 }
 
 /// An id or name made safe to use as a file or folder name.
@@ -16,7 +34,7 @@ pub fn safe_name(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
 }
 
-/// `~/Library/Application Support/wpui/media/<what>/<folder>/`, created on demand.
+/// `~/Library/Application Support/celer/media/<what>/<folder>/`, created on demand.
 fn media_folder(what: &str, folder: &str) -> PathBuf {
     let dir = data_dir().join("media").join(what).join(safe_name(folder));
     let _ = std::fs::create_dir_all(&dir);
@@ -97,6 +115,25 @@ mod tests {
 
     fn mid(s: &str) -> MessageId {
         MessageId::new(s)
+    }
+
+    #[test]
+    fn adopt_legacy_dir_moves_old_data_once() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("wpui");
+        let new = root.path().join("celer");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("whatsapp.db"), b"session").unwrap();
+
+        adopt_legacy_dir(&legacy, &new);
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read(new.join("whatsapp.db")).unwrap(), b"session");
+
+        // An existing new folder is never overwritten.
+        std::fs::create_dir_all(&legacy).unwrap();
+        adopt_legacy_dir(&legacy, &new);
+        assert!(legacy.exists());
+        assert_eq!(std::fs::read(new.join("whatsapp.db")).unwrap(), b"session");
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub enum ThemeKind {
     Dark,
 }
 
-/// Every UI color role WPUI draws with.
+/// Every UI color role Celer draws with.
 #[derive(Clone, Copy, Debug)]
 pub struct ThemeTokens {
     pub accent: u32,

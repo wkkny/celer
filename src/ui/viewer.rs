@@ -25,7 +25,7 @@ fn viewable(kind: MediaKind) -> bool {
     matches!(kind, MediaKind::Image | MediaKind::Sticker | MediaKind::Video | MediaKind::Gif)
 }
 
-impl Wpui {
+impl Celer {
     pub(super) fn is_viewable(&self, chat: &Jid, id: &MessageId) -> bool {
         self.session.store
             .message(chat, id)

@@ -1,8 +1,8 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# WPUI
+# Celer
 
-WPUI is an unofficial native macOS desktop client for WhatsApp, built in Rust with [GPUI](https://gpui.rs) (`gpui-kit`). It connects directly to WhatsApp as a linked device using [`whatsapp-rust`](https://github.com/jlucaso1/whatsapp-rust), storing your session, chat history, and media locally on your Mac.
+Celer is an unofficial native macOS desktop client for WhatsApp, built in Rust with [GPUI](https://gpui.rs) (`gpui-kit`). It connects directly to WhatsApp as a linked device using [`whatsapp-rust`](https://github.com/jlucaso1/whatsapp-rust), storing your session, chat history, and media locally on your Mac.
 
 ## Features
 
@@ -27,16 +27,16 @@ WPUI is an unofficial native macOS desktop client for WhatsApp, built in Rust wi
 
 ```sh
 cargo run --release          # build and run the bare binary (or `cargo run` for dev builds)
-scripts/bundle.sh --open     # build, ad-hoc sign, and launch target/release/bundle/WPUI.app
+scripts/bundle.sh --open     # build, ad-hoc sign, and launch target/release/bundle/Celer.app
 ```
 
-Running from `WPUI.app` is required for full macOS notification support (app identity and click-to-open).
+Running from `Celer.app` is required for full macOS notification support (app identity and click-to-open).
 
 ### Linking Your Phone
 
-1. Launch WPUI. On first run, it displays a QR code.
+1. Launch Celer. On first run, it displays a QR code.
 2. Open WhatsApp on your phone and go to **Settings > Linked devices > Link a device**.
-3. Scan the QR code shown in WPUI.
+3. Scan the QR code shown in Celer.
 4. Keep WhatsApp open on your phone while your recent chat history imports.
 
 ### Terminal Link Test
@@ -56,7 +56,7 @@ Running from `WPUI.app` is required for full macOS notification support (app ide
 
 ## Data and Privacy
 
-All data is stored locally under `~/Library/Application Support/wpui/`:
+All data is stored locally under `~/Library/Application Support/celer/`. Builds from before the rename to Celer used `wpui/`, and Celer moves that folder to the new name on first launch, so you stay linked. The folder contains:
 
 - `whatsapp.db` (and SQLite `-wal`/`-shm` files): WhatsApp linked-device session and encryption state.
 - `chats.db` (and `-wal`/`-shm` files): SQLite database of chats, messages, contacts, LID-to-phone aliases, profile metadata, and custom quick reactions (automatically migrates an older `chats.json` if present).
@@ -64,9 +64,9 @@ All data is stored locally under `~/Library/Application Support/wpui/`:
 - `avatars/`: Cached profile pictures.
 - `settings.json` (and `wallpaper-*` if set): User preferences and custom chat wallpaper image.
 
-WPUI does not send data to any third-party servers; it communicates only with WhatsApp's servers through `whatsapp-rust`.
+Celer does not send data to any third-party servers; it communicates only with WhatsApp's servers through `whatsapp-rust`.
 
-To unlink this Mac, click **Log out** in the sidebar footer or in **Settings > Account** (click twice to confirm). Logging out disconnects the linked device, removes the local session and chat store, and returns to the QR screen. You can also delete `~/Library/Application Support/wpui/whatsapp.db` manually and remove the linked device from **WhatsApp > Settings > Linked devices** on your phone.
+To unlink this Mac, click **Log out** in the sidebar footer or in **Settings > Account** (click twice to confirm). Logging out disconnects the linked device, removes the local session and chat store, and returns to the QR screen. You can also delete `~/Library/Application Support/celer/whatsapp.db` manually and remove the linked device from **WhatsApp > Settings > Linked devices** on your phone.
 
 ## Project Layout
 
@@ -90,7 +90,7 @@ To unlink this Mac, click **Log out** in the sidebar footer or in **Settings > A
 | `src/emoji.rs` | Unicode emoji categories and default quick reactions |
 | `src/icons.rs` | Embedded Lucide-style SVG icons (`assets/icons/`) |
 | `src/bin/wa_link.rs` | Terminal-only linked-device test binary |
-| `scripts/bundle.sh` | Builds and ad-hoc signs `WPUI.app` |
+| `scripts/bundle.sh` | Builds and ad-hoc signs `Celer.app` |
 
 ## Releases and updates
 
@@ -99,9 +99,9 @@ Prebuilt Apple Silicon macOS bundles are published on GitHub Releases across two
 - **dev:** Every push to `main` replaces a single rolling prerelease tagged `dev`.
 - **stable:** Pushing a `v*` tag (for example `v0.2.0`) publishes a regular release for that version.
 
-Each release contains `WPUI.zip` (`WPUI.app`) and a `latest.json` manifest used by the in-app updater (`releases/latest/download/latest.json` for `stable`, `releases/download/dev/latest.json` for `dev`).
+Each release contains `Celer.zip` (`Celer.app`) and a `latest.json` manifest used by the in-app updater (`releases/latest/download/latest.json` for `stable`, `releases/download/dev/latest.json` for `dev`).
 
-Builds are ad-hoc signed (not Apple notarized), so after downloading and extracting a release manually for the first time, right-click `WPUI.app` and choose **Open** to allow macOS Gatekeeper to run it.
+Builds are ad-hoc signed (not Apple notarized), so after downloading and extracting a release manually for the first time, right-click `Celer.app` and choose **Open** to allow macOS Gatekeeper to run it.
 
 To cut a stable release:
 
@@ -116,8 +116,8 @@ To cut a stable release:
 
 ## Disclaimer
 
-WPUI is an unofficial, independent project and is not affiliated with, endorsed by, or sponsored by WhatsApp LLC or Meta Platforms, Inc. "WhatsApp" is a trademark of its respective owner. Using unofficial clients may violate WhatsApp's Terms of Service and can result in the linked phone number being banned. Use at your own risk.
+Celer is an unofficial, independent project and is not affiliated with, endorsed by, or sponsored by WhatsApp LLC or Meta Platforms, Inc. "WhatsApp" is a trademark of its respective owner. Using unofficial clients may violate WhatsApp's Terms of Service and can result in the linked phone number being banned. Use at your own risk.
 
 ## License
 
-Licensed under `AGPL-3.0-only` (see [LICENSE](LICENSE)), as WPUI includes code derived from Signal's `libsignal` (AGPL-3.0) via the `whatsapp-rust` dependency.
+Licensed under `AGPL-3.0-only` (see [LICENSE](LICENSE)), as Celer includes code derived from Signal's `libsignal` (AGPL-3.0) via the `whatsapp-rust` dependency.

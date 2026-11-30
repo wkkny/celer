@@ -1,8 +1,8 @@
 //! macOS notifications and the Dock badge.
 //!
-//! Proper notifications (WPUI's name, click to open the chat) need the app to
-//! run from a bundle, `WPUI.app` (see `scripts/bundle.sh`). Run as a bare
-//! binary, macOS has no app identity to attach them to, so WPUI falls back to
+//! Proper notifications (Celer's name, click to open the chat) need the app to
+//! run from a bundle, `Celer.app` (see `scripts/bundle.sh`). Run as a bare
+//! binary, macOS has no app identity to attach them to, so Celer falls back to
 //! a plain `osascript` notification that can't open the chat.
 
 use std::cell::RefCell;
@@ -36,13 +36,13 @@ thread_local! {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "WPUINotificationDelegate"]
+    #[name = "CelerNotificationDelegate"]
     struct Delegate;
 
     unsafe impl NSObjectProtocol for Delegate {}
 
     unsafe impl UNUserNotificationCenterDelegate for Delegate {
-        /// Show banners even while WPUI is frontmost (we only post when needed).
+        /// Show banners even while Celer is frontmost (we only post when needed).
         #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
         fn will_present(
             &self,

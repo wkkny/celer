@@ -1,4 +1,4 @@
-//! The main WPUI window: chat list on the left, conversation on the right,
+//! The main Celer window: chat list on the left, conversation on the right,
 //! or the QR link screen when no WhatsApp account is linked yet.
 
 use std::collections::HashSet;
@@ -62,7 +62,7 @@ enum Filter {
 }
 
 
-pub struct Wpui {
+pub struct Celer {
     /// Chats and the WhatsApp-facing rules; see `domain::session`.
     session: Session,
     wa: WaHandle,
@@ -136,7 +136,7 @@ pub struct Wpui {
     _subscriptions: Vec<Subscription>,
 }
 
-impl Wpui {
+impl Celer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -485,7 +485,7 @@ impl Wpui {
             let failed = match batch {
                 Some(batch) => cx
                     .background_executor()
-                    .spawn(async move { batch.write().inspect_err(|e| eprintln!("wpui: failed to save chats.db: {e}")).is_err() })
+                    .spawn(async move { batch.write().inspect_err(|e| eprintln!("celer: failed to save chats.db: {e}")).is_err() })
                     .await,
                 None => false,
             };
@@ -935,7 +935,7 @@ impl Wpui {
                     .text_center()
                     .text_color(theme::text_secondary())
                     .child(
-                        "WPUI is an unofficial client. Linking it may break WhatsApp's terms \
+                        "Celer is an unofficial client. Linking it may break WhatsApp's terms \
                          of service, and accounts that use unofficial clients can be banned.",
                     ),
             )
@@ -1013,7 +1013,7 @@ impl Wpui {
                         div()
                             .text_size(px(28.))
                             .text_color(theme::text_primary())
-                            .child("Link WPUI to your WhatsApp"),
+                            .child("Link Celer to your WhatsApp"),
                     )
                     .child(instruction("1", "Open WhatsApp on your phone"))
                     .child(instruction("2", "Go to Settings → Linked devices"))
@@ -1296,10 +1296,10 @@ impl Wpui {
                 div()
                     .id("logout")
                     .when(confirming, |el| {
-                        el.tooltip(tip_detail("Click again to log out", "WPUI will stop receiving your messages."))
+                        el.tooltip(tip_detail("Click again to log out", "Celer will stop receiving your messages."))
                     })
                     .when(!confirming, |el| {
-                        el.tooltip(tip_detail("Log out", "Unlinks WPUI from your WhatsApp. You can link again any time."))
+                        el.tooltip(tip_detail("Log out", "Unlinks Celer from your WhatsApp. You can link again any time."))
                     })
                     .flex()
                     .flex_none()
@@ -1847,7 +1847,7 @@ impl Wpui {
                 div()
                     .text_size(px(28.))
                     .text_color(theme::text_primary())
-                    .child("WPUI for Desktop"),
+                    .child("Celer for Desktop"),
             )
             .child(
                 div()
@@ -1860,13 +1860,13 @@ impl Wpui {
     }
 }
 
-impl Focusable for Wpui {
+impl Focusable for Celer {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl Render for Wpui {
+impl Render for Celer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let system_dark = matches!(
             window.appearance(),
@@ -1886,7 +1886,7 @@ impl Render for Wpui {
                     cx,
                 );
             }
-            // Placeholder text and text selection follow the WPUI theme.
+            // Placeholder text and text selection follow the Celer theme.
             // Only write on change: updating the global re-renders windows.
             let placeholder: gpui::Hsla = theme::placeholder().into();
             let selection: gpui::Hsla = theme::selection().into();
@@ -2529,7 +2529,7 @@ const SENDER_AVATAR: f32 = 28.;
 fn message_row(
     row: &MessageRow,
     chat: &Jid,
-    view: &WeakEntity<Wpui>,
+    view: &WeakEntity<Celer>,
     picker: Option<&Picker>,
     quick: &[SharedString],
     gifs: &Rc<RefCell<GifPlayers>>,
@@ -2581,7 +2581,7 @@ fn name_initials(name: &str) -> String {
 fn message_row_inner(
     row: &MessageRow,
     chat: &Jid,
-    view: &WeakEntity<Wpui>,
+    view: &WeakEntity<Celer>,
     picker: Option<&Picker>,
     quick: &[SharedString],
     gifs: &Rc<RefCell<GifPlayers>>,
@@ -2814,7 +2814,7 @@ fn message_row_inner(
             let group = SharedString::from(format!("row-{id}"));
             let call = {
                 let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
-                move |f: fn(&mut Wpui, &Jid, &MessageId, &mut Window, &mut Context<Wpui>)| {
+                move |f: fn(&mut Celer, &Jid, &MessageId, &mut Window, &mut Context<Celer>)| {
                     let (view, chat, id) = (view.clone(), chat.clone(), id.clone());
                     move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
                         let _ = view.update(cx, |this, cx| f(this, &chat, &id, window, cx));
@@ -3259,7 +3259,7 @@ fn media_icon(kind: MediaKind) -> Icon {
     }
 }
 
-fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Wpui>) -> AnyElement {
+fn chat_row(row: &ChatRow, selected: bool, view: WeakEntity<Celer>) -> AnyElement {
     let jid = row.jid.clone();
 
     let preview: AnyElement = if let Some(typing) = &row.typing {

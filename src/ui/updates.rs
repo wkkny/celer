@@ -18,7 +18,7 @@ pub(super) enum UpdateState {
     Checking,
     UpToDate,
     /// Newer build published, but this copy can't replace itself (not
-    /// running from WPUI.app, e.g. `cargo run`).
+    /// running from Celer.app, e.g. `cargo run`).
     Available(Manifest),
     Downloading(Manifest),
     /// Downloaded and verified; restarting installs it.
@@ -26,7 +26,7 @@ pub(super) enum UpdateState {
     Failed(String),
 }
 
-impl Wpui {
+impl Celer {
     /// Checks now and then every `CHECK_EVERY`, while automatic updates are on.
     pub(super) fn start_update_checks(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -65,7 +65,7 @@ impl Wpui {
         let manifest = match fetched {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("wpui: update check failed: {e}");
+                eprintln!("celer: update check failed: {e}");
                 self.update = UpdateState::Failed(e);
                 if manual {
                     self.show_notice("Couldn't check for updates", cx);
@@ -77,7 +77,7 @@ impl Wpui {
         if !is_update(&BuildInfo::current(), channel, &manifest) {
             self.update = UpdateState::UpToDate;
             if manual {
-                self.show_notice("WPUI is up to date", cx);
+                self.show_notice("Celer is up to date", cx);
             }
             cx.notify();
             return;
@@ -99,7 +99,7 @@ impl Wpui {
                 this.update = match staged {
                     Ok(staged) => UpdateState::Ready { manifest, staged },
                     Err(e) => {
-                        eprintln!("wpui: update download failed: {e}");
+                        eprintln!("celer: update download failed: {e}");
                         if manual {
                             this.show_notice("Couldn't download the update", cx);
                         }
@@ -118,7 +118,7 @@ impl Wpui {
         match update::install_and_relaunch(staged) {
             Ok(()) => cx.quit(),
             Err(e) => {
-                eprintln!("wpui: update install failed: {e}");
+                eprintln!("celer: update install failed: {e}");
                 self.update = UpdateState::Failed(e);
                 self.show_notice("Couldn't install the update", cx);
             }
@@ -171,7 +171,7 @@ impl Wpui {
                         .shadow_md()
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::accent_dark()))
-                        .tooltip(tip(format!("Install WPUI {} and restart", manifest.version)))
+                        .tooltip(tip(format!("Install Celer {} and restart", manifest.version)))
                         .child(icon(Icon::Download, px(14.)).text_color(rgb(0xffffff)))
                         .child("Restart to update")
                         .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx))),

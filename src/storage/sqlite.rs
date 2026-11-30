@@ -345,13 +345,13 @@ impl Store {
     pub fn load() -> Self {
         let mut store = if db_path().exists() {
             Self::load_from(&db_path()).unwrap_or_else(|e| {
-                eprintln!("wpui: failed to read chats.db: {e}");
+                eprintln!("celer: failed to read chats.db: {e}");
                 Self::default()
             })
         } else if let Some(legacy) = Self::load_json_legacy() {
             // One-shot import from the old monolithic JSON file.
             if let Err(e) = legacy.persist() {
-                eprintln!("wpui: failed to migrate chats.json → chats.db: {e}");
+                eprintln!("celer: failed to migrate chats.json → chats.db: {e}");
             } else {
                 let bak = json_legacy_path().with_extension("json.bak");
                 let _ = std::fs::rename(json_legacy_path(), bak);

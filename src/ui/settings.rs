@@ -49,7 +49,7 @@ pub struct Settings {
     /// Chat background: a colour preset (index into `theme::WALLPAPERS`)…
     #[serde(default)]
     pub wallpaper: usize,
-    /// …or a picture, copied into WPUI's data folder.
+    /// …or a picture, copied into Celer's data folder.
     #[serde(default)]
     pub wallpaper_image: Option<std::path::PathBuf>,
     #[serde(default = "yes")]

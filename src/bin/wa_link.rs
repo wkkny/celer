@@ -1,10 +1,10 @@
-//! Link test: pair WPUI with a phone as a WhatsApp linked device and print
+//! Link test: pair Celer with a phone as a WhatsApp linked device and print
 //! incoming messages to the terminal. No UI; this only proves the connection.
 //!
 //!   cargo run --bin wa_link
 //!
 //! Scan the QR code from WhatsApp > Settings > Linked devices > Link a device.
-//! The session is stored in `~/Library/Application Support/wpui/whatsapp.db`,
+//! The session is stored in `~/Library/Application Support/celer/whatsapp.db`,
 //! so later runs reconnect without scanning. Delete that file to unlink locally.
 //!
 //! Pass `--qr-file <path.svg>` to also write each QR code as an SVG, for when
@@ -18,7 +18,7 @@ use whatsapp_rust::prelude::*;
 
 fn session_path() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let dir = home.join("Library/Application Support/wpui");
+    let dir = home.join("Library/Application Support/celer");
     std::fs::create_dir_all(&dir).expect("create session directory");
     dir.join("whatsapp.db")
 }

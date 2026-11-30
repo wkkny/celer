@@ -4,7 +4,7 @@ use super::*;
 use crate::domain::model::{Jid, MessageId};
 use gpui_kit::component::input::{Escape, MoveDown, MoveUp};
 
-gpui::actions!(wpui, [OpenPalette]);
+gpui::actions!(celer, [OpenPalette]);
 
 pub(super) struct Palette {
     pub results: Vec<PaletteItem>,
@@ -42,7 +42,7 @@ fn snippet(text: &str, query_lower: &str) -> String {
     out
 }
 
-impl Wpui {
+impl Celer {
     pub(super) fn open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette().is_some() {
             self.close_palette(window, cx);

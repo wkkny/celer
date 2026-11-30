@@ -719,7 +719,7 @@ fn delete_everyone_sent_marks_deleted_local_unsent_removes() {
 fn delete_here_incoming_with_media_file_removes_and_wa() {
     let mut store = Store::default();
     ensure_chat(&mut store, CHAT);
-    let path = PathBuf::from("/tmp/wpui-test-media.bin");
+    let path = PathBuf::from("/tmp/celer-test-media.bin");
     let mut m = local_msg("in1", "pic", false);
     m.sender_jid = Some(jid(CHAT));
     m.media = Some(Media {
@@ -766,8 +766,8 @@ fn delete_here_incoming_with_media_file_removes_and_wa() {
 fn delete_for_everyone_emits_remove_file_for_media_and_thumbnail_before_save() {
     let mut store = Store::default();
     ensure_chat(&mut store, CHAT);
-    let file = PathBuf::from("/tmp/wpui-everyone-media.mp4");
-    let thumb = PathBuf::from("/tmp/wpui-everyone-thumb.jpg");
+    let file = PathBuf::from("/tmp/celer-everyone-media.mp4");
+    let thumb = PathBuf::from("/tmp/celer-everyone-thumb.jpg");
     let mut m = local_msg("server-media", "clip", true);
     m.media = Some(Media {
         kind: MediaKind::Video,

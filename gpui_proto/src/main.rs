@@ -1,5 +1,5 @@
 //! Minimal window exercising gpui-component Input, Textarea, Switch, and Tooltip.
-//! Compare with WPUI's hand-rolled `text_input` on gpui 0.2.2.
+//! Compare with Celer's hand-rolled `text_input` on gpui 0.2.2.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};

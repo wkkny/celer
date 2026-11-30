@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::palette::Palette;
 use super::panels::GroupPanel;
 use super::viewer::Viewer;
-use super::{ReplyDraft, Wpui};
+use super::{ReplyDraft, Celer};
 
 /// Drawn over the whole window.
 pub(super) enum Overlay {
@@ -38,7 +38,7 @@ pub(super) struct ComposerState {
     pub emoji_closed: Option<Instant>,
 }
 
-impl Wpui {
+impl Celer {
     /// Opens (or, with `None`, closes) the overlay. Replacing the media viewer
     /// stops its video, whichever way it goes away.
     pub(super) fn set_overlay(&mut self, overlay: Option<Overlay>) {

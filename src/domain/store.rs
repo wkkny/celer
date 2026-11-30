@@ -1,4 +1,4 @@
-//! In-memory chat store: every chat and message WPUI has seen.
+//! In-memory chat store: every chat and message Celer has seen.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1263,8 +1263,8 @@ mod tests {
     fn mark_deleted_returns_media_and_thumbnail_paths() {
         let mut store = Store::default();
         let id = jid("1@s.whatsapp.net");
-        let file = PathBuf::from("/tmp/wpui-media.jpg");
-        let thumb = PathBuf::from("/tmp/wpui-thumb.jpg");
+        let file = PathBuf::from("/tmp/celer-media.jpg");
+        let thumb = PathBuf::from("/tmp/celer-thumb.jpg");
         let mut m = msg("m", "photo", 1, false);
         let mut med = media(MediaKind::Image);
         med.file = Some(file.clone());

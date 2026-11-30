@@ -1,4 +1,4 @@
-# WPUI → GPUI Kit / gpui-component port map
+# Celer → GPUI Kit / gpui-component port map
 
 ## Stack change
 
@@ -11,7 +11,7 @@
 
 Prototype-only crate: [`gpui_proto/`](gpui_proto/) — Input, Textarea, Switch, Button, themed layout.
 
-## API drift fixed in WPUI (compile / run)
+## API drift fixed in Celer (compile / run)
 
 - `window.focus(handle)` → `window.focus(handle, cx)`
 - `uniform_list::…::track_scroll(handle)` → `track_scroll(&handle)`
@@ -22,7 +22,7 @@ Prototype-only crate: [`gpui_proto/`](gpui_proto/) — Input, Textarea, Switch, 
 
 ## Widget mapping (target vs current)
 
-| WPUI (0.2.2) | gpui-component replacement | Status |
+| Celer (0.2.2) | gpui-component replacement | Status |
 |--------------|----------------------------|--------|
 | `src/text_input.rs` `TextInput` | `InputState` + `Input`, `TextareaState` + `Textarea` | **Done** — module removed |
 | Message composer (`Entity<TextInput>`) | `Textarea` (multi-line, Shift+Enter) | **Done** |
@@ -53,10 +53,10 @@ Avoid `use gpui_kit::*` alongside `FieldEvent` — GPUI's window `InputEvent` tr
 # Prototype
 cd gpui_proto && cargo run --release
 
-# WPUI
+# Celer
 ./scripts/bundle.sh --open
 # or
-cargo build --release && open target/release/bundle/WPUI.app
+cargo build --release && open target/release/bundle/Celer.app
 ```
 
 ## Remaining work (ordered)

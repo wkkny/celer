@@ -1,4 +1,4 @@
-//! The WhatsApp side of WPUI.
+//! The WhatsApp side of Celer.
 //!
 //! `whatsapp-rust` runs on Tokio, while GPUI has its own executor, so the
 //! client lives on a dedicated thread with its own Tokio runtime. The UI talks
@@ -81,7 +81,7 @@ async fn run_session(events: Sender<WaEvent>, commands: Receiver<WaCommand>) -> 
     let store = match SqliteStore::new(path.to_string_lossy().as_ref()).await {
         Ok(store) => store,
         Err(e) => {
-            eprintln!("wpui: could not open WhatsApp session store: {e}");
+            eprintln!("celer: could not open WhatsApp session store: {e}");
             return false;
         }
     };
@@ -112,7 +112,7 @@ async fn run_session(events: Sender<WaEvent>, commands: Receiver<WaCommand>) -> 
     let bot = match bot {
         Ok(bot) => bot,
         Err(e) => {
-            eprintln!("wpui: could not start WhatsApp client: {e}");
+            eprintln!("celer: could not start WhatsApp client: {e}");
             return false;
         }
     };
@@ -315,7 +315,7 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
                         .send(WaEvent::Reaction { chat, target: target.id, sender: Reactor::Me, emoji })
                         .await;
                 }
-                Err(e) => eprintln!("wpui: reaction failed: {e}"),
+                Err(e) => eprintln!("celer: reaction failed: {e}"),
             }
         }
         WaCommand::SetPushName(name) => match client.profile().set_push_name(&name).await {
@@ -358,7 +358,7 @@ async fn run_command(command: WaCommand, client: &Arc<Client>, events: &Sender<W
             for (sender, ids) in by_sender {
                 let ids: Vec<&str> = ids.iter().map(MessageId::as_str).collect();
                 if let Err(e) = client.mark_as_read(&chat_jid, sender.as_ref(), &ids).await {
-                    eprintln!("wpui: mark as read failed: {e}");
+                    eprintln!("celer: mark as read failed: {e}");
                 }
             }
         }

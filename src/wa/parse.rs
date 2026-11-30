@@ -1,4 +1,4 @@
-//! Converts WhatsApp protocol messages and history sync payloads into WPUI's domain model.
+//! Converts WhatsApp protocol messages and history sync payloads into Celer's domain model.
 
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore_binary::JidExt;

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::domain::update::{Channel, Manifest};
 
 /// Where releases are published.
-pub const REPO: &str = "wkkny/wpui";
+pub const REPO: &str = "wkkny/celer";
 
 /// The fixed URL of a channel's manifest: stable is GitHub's "latest release"
 /// (which skips prereleases), dev is the rolling `dev` prerelease.
@@ -30,7 +30,7 @@ pub fn manifest_url(channel: Channel) -> String {
 pub fn fetch_manifest(channel: Channel) -> Result<Manifest, String> {
     let url = manifest_url(channel);
     let mut response = ureq::get(&url)
-        .header("User-Agent", "WPUI-updater")
+        .header("User-Agent", "Celer-updater")
         .call()
         .map_err(|e| format!("fetching manifest: {e}"))?;
     let body = response
@@ -42,7 +42,7 @@ pub fn fetch_manifest(channel: Channel) -> Result<Manifest, String> {
 
 /// Downloads the zip into the data folder's `updates/`, checks its SHA-256
 /// against the manifest, unpacks it, and returns the path of the unpacked
-/// `WPUI.app`, ready for `install`.
+/// `Celer.app`, ready for `install`.
 pub fn download(manifest: &Manifest) -> Result<PathBuf, String> {
     let updates = crate::storage::paths::data_dir().join("updates");
     if updates.exists() {
@@ -50,10 +50,10 @@ pub fn download(manifest: &Manifest) -> Result<PathBuf, String> {
     }
     fs::create_dir_all(&updates).map_err(|e| format!("creating updates dir: {e}"))?;
 
-    let zip_path = updates.join("WPUI.zip");
+    let zip_path = updates.join("Celer.zip");
     {
         let mut response = ureq::get(&manifest.url)
-            .header("User-Agent", "WPUI-updater")
+            .header("User-Agent", "Celer-updater")
             .call()
             .map_err(|e| format!("downloading update: {e}"))?;
         let mut reader = response.body_mut().as_reader();
@@ -78,9 +78,9 @@ pub fn download(manifest: &Manifest) -> Result<PathBuf, String> {
         return Err(format!("ditto unzip failed with {status}"));
     }
 
-    let app = updates.join("WPUI.app");
+    let app = updates.join("Celer.app");
     if !app.is_dir() {
-        return Err("unpacked update is missing WPUI.app".into());
+        return Err("unpacked update is missing Celer.app".into());
     }
     Ok(app)
 }
@@ -137,13 +137,13 @@ pub fn install_and_relaunch(staged: &Path) -> Result<(), String> {
     let bundle = current_bundle().ok_or_else(|| {
         "not running from a .app bundle; can't install an update".to_string()
     })?;
-    let old = bundle
-        .parent()
-        .ok_or_else(|| "bundle has no parent directory".to_string())?
-        .join("WPUI.app.old");
+    // Install over whatever the running bundle is called (an older name
+    // included), so a rename of the app never breaks updating.
+    let old = aside_path(&bundle);
 
     if old.exists() {
-        fs::remove_dir_all(&old).map_err(|e| format!("removing stale WPUI.app.old: {e}"))?;
+        fs::remove_dir_all(&old)
+            .map_err(|e| format!("removing stale {}: {e}", old.display()))?;
     }
 
     fs::rename(&bundle, &old).map_err(|e| format!("moving current bundle aside: {e}"))?;
@@ -192,6 +192,13 @@ pub fn install_and_relaunch(staged: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the running bundle is moved during an install: `<bundle>.old`.
+fn aside_path(bundle: &Path) -> PathBuf {
+    let mut name = bundle.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    bundle.with_file_name(name)
+}
+
 fn is_cross_device(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::CrossesDevices
 }
@@ -210,11 +217,11 @@ mod tests {
     fn manifest_url_stable_and_dev() {
         assert_eq!(
             manifest_url(Channel::Stable),
-            "https://github.com/wkkny/wpui/releases/latest/download/latest.json"
+            "https://github.com/wkkny/celer/releases/latest/download/latest.json"
         );
         assert_eq!(
             manifest_url(Channel::Dev),
-            "https://github.com/wkkny/wpui/releases/download/dev/latest.json"
+            "https://github.com/wkkny/celer/releases/download/dev/latest.json"
         );
     }
 
@@ -236,20 +243,32 @@ mod tests {
     }
 
     #[test]
+    fn aside_path_keeps_the_bundle_name() {
+        assert_eq!(
+            aside_path(Path::new("/Applications/Celer.app")),
+            PathBuf::from("/Applications/Celer.app.old")
+        );
+        assert_eq!(
+            aside_path(Path::new("/Applications/WPUI.app")),
+            PathBuf::from("/Applications/WPUI.app.old")
+        );
+    }
+
+    #[test]
     fn find_app_bundle_walks_to_dot_app() {
         let root = tempfile::tempdir().unwrap();
         let macos = root
             .path()
-            .join("WPUI.app")
+            .join("Celer.app")
             .join("Contents")
             .join("MacOS");
         fs::create_dir_all(&macos).unwrap();
-        let exe = macos.join("WPUI");
+        let exe = macos.join("Celer");
         File::create(&exe).unwrap();
 
         assert_eq!(
             find_app_bundle(&exe),
-            Some(root.path().join("WPUI.app"))
+            Some(root.path().join("Celer.app"))
         );
 
         // No Contents/MacOS → None.
@@ -259,7 +278,7 @@ mod tests {
         assert_eq!(find_app_bundle(&bare), None);
 
         // cargo-style path with no .app ancestor.
-        let cargo_exe = root.path().join("target").join("debug").join("wpui");
+        let cargo_exe = root.path().join("target").join("debug").join("celer");
         fs::create_dir_all(cargo_exe.parent().unwrap()).unwrap();
         File::create(&cargo_exe).unwrap();
         assert_eq!(find_app_bundle(&cargo_exe), None);

@@ -106,7 +106,7 @@ struct SharedLink {
     when: String,
 }
 
-impl Wpui {
+impl Celer {
     pub(super) fn toggle_links_panel(&mut self, cx: &mut Context<Self>) {
         if self.links_panel_open() {
             self.side_panel = None;

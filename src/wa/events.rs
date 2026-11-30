@@ -178,11 +178,11 @@ fn inline_contacts(history: &wa::HistorySync) -> (NamePairs, AliasPairs) {
     (names, aliases)
 }
 
-/// With `WPUI_DEBUG_NAMES=1`, records where each name came from in
+/// With `CELER_DEBUG_NAMES=1`, records where each name came from in
 /// `names-debug.tsv` next to the chat store, to trace missing names.
 pub(super) fn debug_names(source: &str, names: &[(AppJid, String)]) {
     use std::io::Write;
-    if std::env::var_os("WPUI_DEBUG_NAMES").is_none() || names.is_empty() {
+    if std::env::var_os("CELER_DEBUG_NAMES").is_none() || names.is_empty() {
         return;
     }
     let path = paths::data_dir().join("names-debug.tsv");
@@ -248,12 +248,12 @@ fn spawn_group_names(client: Arc<Client>, events: Sender<WaEvent>) {
                     .collect::<Vec<_>>();
                 let _ = events.send(WaEvent::Names(NameKind::Saved, names)).await;
             }
-            Err(e) => eprintln!("wpui: could not fetch groups: {e}"),
+            Err(e) => eprintln!("celer: could not fetch groups: {e}"),
         }
     });
 }
 
-/// Skip status updates, newsletters and broadcast lists: WPUI shows chats only.
+/// Skip status updates, newsletters and broadcast lists: Celer shows chats only.
 pub(super) fn wanted_chat(jid: &Jid) -> bool {
     !(jid.is_status_broadcast() || jid.is_newsletter() || jid.is_broadcast_list())
 }

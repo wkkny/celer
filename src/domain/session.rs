@@ -278,7 +278,7 @@ impl Session {
         effects
     }
 
-    /// Handles one thing the user did. Port of the old `Wpui` methods
+    /// Handles one thing the user did. Port of the old `Celer` methods
     /// (`open_chat`, `on_composer_change`, `stop_composing`, `send_message`,
     /// `send_files`, `send_saved`, `react`, `delete_message`,
     /// `toggle_quick_reaction`, `save_name`, `start_chat`): their store and

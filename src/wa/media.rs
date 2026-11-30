@@ -25,7 +25,7 @@ pub(super) async fn fetch_avatar(client: &Client, chat: &AppJid) -> Option<PathB
         Ok(Some(picture)) => picture,
         Ok(None) => return None,
         Err(e) => {
-            eprintln!("wpui: profile picture for {chat} failed: {e}");
+            eprintln!("celer: profile picture for {chat} failed: {e}");
             return None;
         }
     };
@@ -49,7 +49,7 @@ pub(super) async fn fetch_avatar(client: &Client, chat: &AppJid) -> Option<PathB
         Ok(bytes) if !bytes.is_empty() => bytes,
         Ok(_) => return None,
         Err(e) => {
-            eprintln!("wpui: downloading profile picture for {chat} failed: {e}");
+            eprintln!("celer: downloading profile picture for {chat} failed: {e}");
             return None;
         }
     };
@@ -355,7 +355,7 @@ pub(super) async fn download(client: &Client, kind: MediaKind, source: MediaSour
             Some(dest)
         }
         Err(e) => {
-            eprintln!("wpui: media download failed: {e}");
+            eprintln!("celer: media download failed: {e}");
             None
         }
     }

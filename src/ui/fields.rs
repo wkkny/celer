@@ -1,4 +1,4 @@
-//! Borderless gpui-component inputs matching WPUI chrome.
+//! Borderless gpui-component inputs matching Celer chrome.
 
 use gpui::{App, Entity, Styled, Window};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use crate::ui::theme;
 
 pub fn line(state: &Entity<InputState>) -> Input {
-    // Force WPUI foreground: kit Input defaults to ActiveTheme, which can stay
+    // Force Celer foreground: kit Input defaults to ActiveTheme, which can stay
     // on light text colors while our chrome is dark (unreadable ⌘K field).
     Input::new(state)
         .appearance(false)

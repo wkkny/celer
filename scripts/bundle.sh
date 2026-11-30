@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds WPUI.app: a proper macOS app bundle, so notifications carry WPUI's
-# name and clicking one opens the chat. Output: target/release/bundle/WPUI.app
+# Builds Celer.app: a proper macOS app bundle, so notifications carry Celer's
+# name and clicking one opens the chat. Output: target/release/bundle/Celer.app
 #
 #   scripts/bundle.sh          # build the bundle
 #   scripts/bundle.sh --open   # build and launch it
@@ -8,23 +8,23 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo build --release
-APP=target/release/bundle/WPUI.app
+APP=target/release/bundle/Celer.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/wpui "$APP/Contents/MacOS/WPUI"
+cp target/release/celer "$APP/Contents/MacOS/Celer"
 
 CARGO_VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-SHORT_VERSION="${WPUI_VERSION:-$CARGO_VERSION}"
-BUNDLE_VERSION="${WPUI_BUILD:-$CARGO_VERSION}"
+SHORT_VERSION="${CELER_VERSION:-$CARGO_VERSION}"
+BUNDLE_VERSION="${CELER_BUILD:-$CARGO_VERSION}"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>WPUI</string>
-  <key>CFBundleDisplayName</key><string>WPUI</string>
-  <key>CFBundleIdentifier</key><string>dev.wpui.desktop</string>
-  <key>CFBundleExecutable</key><string>WPUI</string>
+  <key>CFBundleName</key><string>Celer</string>
+  <key>CFBundleDisplayName</key><string>Celer</string>
+  <key>CFBundleIdentifier</key><string>dev.celer.desktop</string>
+  <key>CFBundleExecutable</key><string>Celer</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${SHORT_VERSION}</string>

@@ -5,9 +5,9 @@ use crate::ui::settings::{Settings, TextSize};
 use gpui_kit::component::input::Escape;
 use gpui_kit::component::switch::Switch;
 
-gpui::actions!(wpui, [OpenSettings]);
+gpui::actions!(celer, [OpenSettings]);
 
-/// Disk used by WPUI, measured when Settings opens.
+/// Disk used by Celer, measured when Settings opens.
 #[derive(Clone, Default)]
 pub(super) struct StorageUsage {
     pub media: u64,
@@ -48,7 +48,7 @@ fn measure() -> StorageUsage {
     }
 }
 
-impl Wpui {
+impl Celer {
     pub(super) fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open() {
             self.close_settings(window, cx);
@@ -291,7 +291,7 @@ impl Wpui {
         let notifications = section("Notifications")
             .child(row(
                 "Message notifications",
-                Some("When WPUI is in the background or the chat isn't open."),
+                Some("When Celer is in the background or the chat isn't open."),
                 Switch::new("set-notify")
                     .checked(s.notifications)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -550,7 +550,7 @@ impl Wpui {
             ))
             .child(row(
                 "Update automatically",
-                Some("Checks when WPUI starts and every few hours, and downloads in the background."),
+                Some("Checks when Celer starts and every few hours, and downloads in the background."),
                 Switch::new("set-auto-update")
                     .checked(s.auto_update)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {

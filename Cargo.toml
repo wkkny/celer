@@ -1,5 +1,5 @@
 [package]
-name = "wpui"
+name = "celer"
 version = "0.1.0"
 edition = "2024"
 description = "A WhatsApp-style desktop messaging UI built with GPUI"

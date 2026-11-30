@@ -31,7 +31,7 @@ pub(super) enum EditField {
     Description,
 }
 
-impl Wpui {
+impl Celer {
     // ----------------------------------------------------------- actions
 
     pub(super) fn set_sidebar(&mut self, mode: SidebarMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -770,7 +770,7 @@ fn field_box(input: &Entity<gpui_kit::component::input::InputState>) -> impl Int
         .child(crate::ui::fields::line(input))
 }
 
-fn edit_row(input: &Entity<gpui_kit::component::input::InputState>, cx: &mut Context<Wpui>) -> impl IntoElement {
+fn edit_row(input: &Entity<gpui_kit::component::input::InputState>, cx: &mut Context<Celer>) -> impl IntoElement {
     div()
         .flex()
         .items_center()

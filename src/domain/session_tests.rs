@@ -862,7 +862,7 @@ fn begin_download_dedups_and_cleared_by_media_downloaded() {
     assert_eq!(rev2.downloads, rev1.downloads);
 
     // MediaDownloaded removes it and bumps downloads revision.
-    let path = PathBuf::from("/tmp/wpui-test-photo.jpg");
+    let path = PathBuf::from("/tmp/celer-test-photo.jpg");
     let _ = s.apply(
         WaEvent::MediaDownloaded {
             chat: jid(chat),
@@ -896,7 +896,7 @@ fn media_downloaded_sets_file_and_ready() {
     msg.media = Some(media(MediaKind::Image));
     store.add_live(msg, false);
     let mut s = session(store, Link::Linked);
-    let path = PathBuf::from("/tmp/wpui-test-photo.jpg");
+    let path = PathBuf::from("/tmp/celer-test-photo.jpg");
 
     let effects = s.apply(
         WaEvent::MediaDownloaded {
@@ -929,7 +929,7 @@ fn media_downloaded_video_without_thumb_needs_preview() {
     msg.media = Some(media(MediaKind::Video));
     store.add_live(msg, false);
     let mut s = session(store, Link::Linked);
-    let path = PathBuf::from("/tmp/wpui-test-clip.mp4");
+    let path = PathBuf::from("/tmp/celer-test-clip.mp4");
 
     let effects = s.apply(
         WaEvent::MediaDownloaded {
@@ -1025,7 +1025,7 @@ fn avatar_event_changes_group_revision_but_not_dm() {
     let _ = s.apply(
         WaEvent::Avatar {
             chat: jid(other_dm),
-            path: Some(PathBuf::from("/tmp/wpui-test-avatar.jpg")),
+            path: Some(PathBuf::from("/tmp/celer-test-avatar.jpg")),
         },
         &ctx(Some(dm), true, NOW),
     );
@@ -1084,8 +1084,8 @@ fn request_avatars_once_per_chat_until_reset() {
 #[test]
 fn deleted_event_emits_remove_file_for_media_and_thumbnail_before_save() {
     let chat = "1@s.whatsapp.net";
-    let file = PathBuf::from("/tmp/wpui-deleted-media.mp4");
-    let thumb = PathBuf::from("/tmp/wpui-deleted-thumb.jpg");
+    let file = PathBuf::from("/tmp/celer-deleted-media.mp4");
+    let thumb = PathBuf::from("/tmp/celer-deleted-thumb.jpg");
     let mut store = Store::default();
     let mut m = wa_msg(chat, "m1", "clip", NOW - 10, false);
     let mut med = media(MediaKind::Video);

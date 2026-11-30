@@ -63,18 +63,18 @@ jobs:
 
       - name: Build app bundle
         env:
-          WPUI_CHANNEL: ${{ steps.meta.outputs.channel }}
-          WPUI_BUILD: ${{ steps.meta.outputs.build }}
-          WPUI_COMMIT: ${{ steps.meta.outputs.commit }}
-          WPUI_VERSION: ${{ steps.meta.outputs.version }}
+          CELER_CHANNEL: ${{ steps.meta.outputs.channel }}
+          CELER_BUILD: ${{ steps.meta.outputs.build }}
+          CELER_COMMIT: ${{ steps.meta.outputs.commit }}
+          CELER_VERSION: ${{ steps.meta.outputs.version }}
         run: scripts/bundle.sh
 
       - name: Package release assets
         env:
-          WPUI_CHANNEL: ${{ steps.meta.outputs.channel }}
-          WPUI_BUILD: ${{ steps.meta.outputs.build }}
-          WPUI_COMMIT: ${{ steps.meta.outputs.commit }}
-          WPUI_VERSION: ${{ steps.meta.outputs.version }}
+          CELER_CHANNEL: ${{ steps.meta.outputs.channel }}
+          CELER_BUILD: ${{ steps.meta.outputs.build }}
+          CELER_COMMIT: ${{ steps.meta.outputs.commit }}
+          CELER_VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: scripts/package.sh
 
@@ -82,8 +82,8 @@ jobs:
         if: steps.meta.outputs.channel == 'dev'
         env:
           GH_TOKEN: ${{ github.token }}
-          WPUI_BUILD: ${{ steps.meta.outputs.build }}
-          WPUI_COMMIT: ${{ steps.meta.outputs.commit }}
+          CELER_BUILD: ${{ steps.meta.outputs.build }}
+          CELER_COMMIT: ${{ steps.meta.outputs.commit }}
         run: |
           set -euo pipefail
           NOTES=$(git log -1 --pretty=%s "$GITHUB_SHA")
@@ -91,19 +91,19 @@ jobs:
           gh release create dev \
             --prerelease \
             --target "$GITHUB_SHA" \
-            --title "Dev build ${WPUI_BUILD} (${WPUI_COMMIT})" \
+            --title "Dev build ${CELER_BUILD} (${CELER_COMMIT})" \
             --notes "$NOTES" \
-            dist/WPUI.zip dist/latest.json
+            dist/Celer.zip dist/latest.json
 
       - name: Publish stable release
         if: steps.meta.outputs.channel == 'stable'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
-          WPUI_VERSION: ${{ steps.meta.outputs.version }}
+          CELER_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           gh release create "$TAG" \
-            --title "WPUI ${WPUI_VERSION}" \
+            --title "Celer ${CELER_VERSION}" \
             --generate-notes \
-            dist/WPUI.zip dist/latest.json
+            dist/Celer.zip dist/latest.json

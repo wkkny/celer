@@ -901,6 +901,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "celer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "chrono",
+ "core-foundation 0.10.1",
+ "emojis",
+ "gpui-kit",
+ "image",
+ "linkify",
+ "mime_guess",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
+ "qrcode",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "unicode-segmentation",
+ "ureq",
+ "whatsapp-rust",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9344,39 +9377,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
-name = "wpui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "block2 0.6.2",
- "chrono",
- "core-foundation 0.10.1",
- "emojis",
- "gpui-kit",
- "image",
- "linkify",
- "mime_guess",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-av-foundation",
- "objc2-core-foundation",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-user-notifications",
- "qrcode",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "unicode-segmentation",
- "ureq",
- "whatsapp-rust",
-]
 
 [[package]]
 name = "writeable"
