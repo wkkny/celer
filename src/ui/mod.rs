@@ -19,6 +19,7 @@ pub(crate) mod notify;
 pub(crate) mod settings;
 pub(crate) mod theme;
 pub(crate) mod tooltip;
+pub(crate) mod audio;
 pub(crate) mod video;
 
 mod format;
@@ -122,6 +123,8 @@ pub struct Celer {
     gif_players: Rc<RefCell<GifPlayers>>,
     /// The video playing inline, shared with the message list's row renderer.
     playing: Rc<RefCell<Option<Playing>>>,
+    /// The voice note or audio file playing inline (also shared with rows).
+    voice: Rc<RefCell<Option<VoicePlaying>>>,
     focus_handle: FocusHandle,
     /// A save is scheduled or being written.
     save_pending: bool,
@@ -270,6 +273,7 @@ impl Celer {
             open_when_downloaded: HashSet::new(),
             previews_requested: HashSet::new(),
             playing: Rc::new(RefCell::new(None)),
+            voice: Rc::new(RefCell::new(None)),
             gif_players: Rc::new(RefCell::new(Vec::new())),
             composer_state: ComposerState::default(),
             reaction_picker: Rc::new(RefCell::new(None)),
@@ -436,7 +440,13 @@ impl Celer {
                         self.viewer_media_ready(&chat, &id, cx);
                     }
                     if let (true, Some(path)) = (open, path) {
-                        open_path(&path);
+                        let audio = self
+                            .session
+                            .store
+                            .message(&chat, &id)
+                            .and_then(|m| m.media.as_ref())
+                            .is_some_and(|m| matches!(m.kind, MediaKind::Voice | MediaKind::Audio));
+                        if audio { self.play_voice(&chat, &id, &path, cx) } else { open_path(&path) }
                     }
                 }
             }
@@ -608,7 +618,20 @@ impl Celer {
             self.open_viewer(chat, id, window, cx);
             return;
         }
-        // Documents and audio open in their own apps.
+        let audio = matches!(media.kind, MediaKind::Voice | MediaKind::Audio);
+        // Same voice note again: pause / resume.
+        if audio
+            && let Some(v) = self.voice.borrow().as_ref().filter(|v| v.chat == *chat && v.id == *id)
+        {
+            v.player.toggle();
+            cx.notify();
+            return;
+        }
+        if audio && let Some(file) = media.file.as_ref().filter(|f| f.exists()) {
+            self.play_voice(chat, id, &file.clone(), cx);
+            return;
+        }
+        // Documents open in their own apps.
         if let Some(file) = media.file.as_ref().filter(|f| f.exists()) {
             open_path(file);
             return;
@@ -620,6 +643,27 @@ impl Celer {
             self.open_when_downloaded.insert((chat.clone(), id.clone()));
         }
         cx.notify();
+    }
+
+    /// Plays a voice note or audio file inline, stopping any other. If macOS
+    /// can't decode it, it opens in another app instead.
+    fn play_voice(&mut self, chat: &Jid, id: &MessageId, path: &std::path::Path, cx: &mut Context<Self>) {
+        self.voice.borrow_mut().take();
+        self.playing.borrow_mut().take();
+        let (chat, id, path) = (chat.clone(), id.clone(), path.to_path_buf());
+        cx.spawn(async move |this, cx| {
+            // Voice notes may need converting first (see `audio::playable`).
+            let source = path.clone();
+            let playable = cx.background_executor().spawn(async move { audio::playable(&source) }).await;
+            let _ = this.update(cx, |this, cx| {
+                match playable.as_deref().and_then(audio::AudioPlayer::play) {
+                    Some(player) => *this.voice.borrow_mut() = Some(VoicePlaying { chat, id, player }),
+                    None => open_path(&path),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Plays a downloaded video in the viewer, stopping any other one.
@@ -692,6 +736,7 @@ impl Celer {
         self.act(Intent::OpenChat(jid.clone()), cx);
         let Some(name) = self.session.store.get(&jid).map(|c| c.display_name()) else { return };
         self.playing.borrow_mut().take();
+        self.voice.borrow_mut().take();
         self.gif_players.borrow_mut().clear();
         self.reaction_picker.borrow_mut().take();
         if self.group_panel().is_some_and(|p| p.jid != jid) {
@@ -1175,10 +1220,10 @@ impl Celer {
                 let quick: Rc<Vec<SharedString>> =
                     Rc::new(self.session.store.quick_reactions().into_iter().map(SharedString::from).collect());
                 // Only rows near the viewport are built and measured.
-                let gifs = self.gif_players.clone();
+                let players = RowPlayers { gifs: self.gif_players.clone(), voice: self.voice.clone() };
                 list(conversation.list.clone(), move |ix, window, _| {
                     let open = picker.borrow().clone();
-                    message_row(&rows[ix], &chat_jid, &view, open.as_ref(), &quick, &gifs, window)
+                    message_row(&rows[ix], &chat_jid, &view, open.as_ref(), &quick, &players, window)
                 })
                     .size_full()
                     .into_any_element()
@@ -1957,6 +2002,19 @@ struct Playing {
     player: VideoPlayer,
 }
 
+/// Inline players the message rows draw from.
+struct RowPlayers {
+    gifs: Rc<RefCell<GifPlayers>>,
+    voice: Rc<RefCell<Option<VoicePlaying>>>,
+}
+
+/// A voice note or audio file playing (or paused) inline.
+struct VoicePlaying {
+    chat: Jid,
+    id: MessageId,
+    player: audio::AudioPlayer,
+}
+
 struct ConversationView {
     jid: Jid,
     /// What `rows` were built from.
@@ -2325,10 +2383,10 @@ fn message_row(
     view: &WeakEntity<Celer>,
     picker: Option<&Picker>,
     quick: &[SharedString],
-    gifs: &Rc<RefCell<GifPlayers>>,
+    players: &RowPlayers,
     window: &mut Window,
 ) -> AnyElement {
-    let el = message_row_inner(row, chat, view, picker, quick, gifs, window);
+    let el = message_row_inner(row, chat, view, picker, quick, players, window);
     // Group senders get their picture in the 64px gutter, level with their
     // name, so bubbles keep the same alignment as everywhere else.
     match row {
@@ -2377,7 +2435,7 @@ fn message_row_inner(
     view: &WeakEntity<Celer>,
     picker: Option<&Picker>,
     quick: &[SharedString],
-    gifs: &Rc<RefCell<GifPlayers>>,
+    players: &RowPlayers,
     window: &mut Window,
 ) -> AnyElement {
     let content: AnyElement = match row {
@@ -2499,7 +2557,7 @@ fn message_row_inner(
                                 .cursor_pointer()
                                 .on_click(activate)
                                 .child(
-                                    match m.gif_file.as_ref().and_then(|f| gif_frame(gifs, chat, id, f, window)) {
+                                    match m.gif_file.as_ref().and_then(|f| gif_frame(&players.gifs, chat, id, f, window)) {
                                         Some(frame) => div()
                                             .w(px(m.width))
                                             .h(px(m.height))
@@ -2561,7 +2619,12 @@ fn message_row_inner(
                             .id(SharedString::from(format!("m-{id}")))
                             .cursor_pointer()
                             .on_click(activate)
-                            .child(media_card(m, from_me)),
+                            .child(media_card(m, from_me, {
+                                // This message's player, if it's the one loaded.
+                                let voice = &players.voice;
+                                let active = voice.borrow().as_ref().is_some_and(|v| v.chat == *chat && v.id == *id);
+                                active.then(|| voice.clone())
+                            })),
                     )
                     .when_some(m.caption.clone(), |el, caption| {
                         el.child(
@@ -2958,7 +3021,39 @@ fn media_overlay(m: &MediaRow) -> impl IntoElement {
 }
 
 /// Voice notes, audio files and documents: an icon, a title and a status.
-fn media_card(m: &MediaRow, on_accent: bool) -> impl IntoElement {
+/// `voice`: this message's audio player, when it's the one loaded; the card
+/// then shows play/pause, a progress bar and the time, updated live.
+fn media_card(m: &MediaRow, on_accent: bool, voice: Option<Rc<RefCell<Option<VoicePlaying>>>>) -> AnyElement {
+    use gpui::AnimationExt;
+    let Some(voice) = voice else { return media_card_at(m, on_accent, None).into_any_element() };
+    let m = m.clone();
+    // Re-render the card from the player's state a few times a second.
+    div()
+        .with_animation("voice-card", gpui::Animation::new(std::time::Duration::from_secs(1)).repeat().with_max_fps(15.), move |el, _| {
+            let state = voice.borrow().as_ref().map(|v| {
+                let (at, total) = v.player.position();
+                VoiceState { playing: v.player.is_playing(), progress: v.player.progress(), at, total }
+            });
+            el.child(media_card_at(&m, on_accent, state))
+        })
+        .into_any_element()
+}
+
+/// Where an inline voice note is.
+#[derive(Clone, Copy)]
+struct VoiceState {
+    playing: bool,
+    progress: f32,
+    at: f64,
+    total: f64,
+}
+
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.).round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn media_card_at(m: &MediaRow, on_accent: bool, voice: Option<VoiceState>) -> impl IntoElement {
     // Inside our own (green) bubbles everything goes light.
     let (card_bg, title_color, detail_color, edge) = if on_accent {
         (rgba(0xffffff_26), rgb(0xffffff), rgba(0xffffff_cc), rgba(0xffffff_66))
@@ -2970,7 +3065,9 @@ fn media_card(m: &MediaRow, on_accent: bool) -> impl IntoElement {
         MediaKind::Audio => (Icon::Play, m.title.clone().unwrap_or("Audio".into()), m.duration.clone()),
         _ => (Icon::File, m.title.clone().unwrap_or("Document".into()), m.detail.clone()),
     };
-    let action = if m.unavailable {
+    let action = if let Some(v) = voice {
+        Some(if v.playing { Icon::Pause } else { Icon::Play })
+    } else if m.unavailable {
         Some(Icon::Alert)
     } else if m.downloading {
         Some(Icon::Loader)
@@ -3014,14 +3111,26 @@ fn media_card(m: &MediaRow, on_accent: bool) -> impl IntoElement {
                 .flex_1()
                 .min_w_0()
                 .child(div().truncate().text_sm().text_color(title_color).child(title))
+                .when_some(voice, |el, v| {
+                    // Progress through the clip.
+                    el.child(
+                        div().mt(px(5.)).h(px(3.)).w_full().rounded_full().bg(edge).child(
+                            div()
+                                .h_full()
+                                .w(relative(v.progress.max(0.02)))
+                                .rounded_full()
+                                .bg(if on_accent { rgb(0xffffff) } else { theme::accent() }),
+                        ),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()
                         .text_color(detail_color)
-                        .child(if m.unavailable {
-                            SharedString::from("No longer available")
-                        } else {
-                            detail.unwrap_or_default()
+                        .child(match voice {
+                            Some(v) => SharedString::from(format!("{} / {}", clock(v.at), clock(v.total))),
+                            None if m.unavailable => SharedString::from("No longer available"),
+                            None => detail.unwrap_or_default(),
                         }),
                 ),
         )
